@@ -3204,3 +3204,193 @@ install of a build containing these fixes (none built here — no
   file touched. The v0.5.0 caveats carry over: .exe Wine-tested
   only, APK never installed on a real device, no live OAuth/mail/IA
   verification, real WebRTC untested.
+
+## Bug hunt 6 — regression sweep + offline media + copy/perf sweep, 2026-11-28/29
+
+Trigger: Stanley ordered the next hunt and will be mostly silent
+until Dec 4 (usage running out) — work as much as possible,
+autonomously. Scope: regression sweep of hunt 5 + new sweep +
+improvements, standing bounds (no new features, no rebrand/colour
+change, no release, no version bump, battery 0-fail). Three
+subagents (regression, sweep-A, sweep-B) + coordinator
+verification/push. Full working notes:
+`qa-screenshots/hunt6/HUNT6-NOTES.md` (local only — qa-screenshots
+is not pushed to GitHub). Baseline battery at hunt start: 830/830.
+
+### TASK 1 — Hunt-5 regression sweep (4 regressions, all fixed)
+
+1. **ToS regressed on reload (R1).** Shared store held across panel
+   switch, but `createMemoryTosStore()` is a plain Map — reload lost
+   acceptance. Fix: `createPersistentTosStore()` (localStorage-backed,
+   memory fallback) in `src/lib/network/tos.ts`, wired in
+   `src/lib/panels.ts`. Re-verified: accepted state survives a full
+   reload.
+2. **Watch panel dropped stored progress (R2).** Store level held,
+   but `streamingViewModel([], …)` passes an empty catalog and the
+   helpers drop non-catalog entries, so the panel showed "Nothing in
+   progress" after reload. Fix: fallback rows from raw stored
+   records (`src/lib/viewer/viewer2-ui.ts`) + render dedupe
+   (`src/lib/panels.ts:323`). Re-verified: "episode-3 · Resume at
+   14:22 (24%)" + "demo-series" after reload.
+3. **Sign-in offline message double-wrapped (R3).**
+   `friendlySignInError` applied at both the call site and the
+   `main.ts` catch, and its own text contains "Failed to fetch".
+   Fix: idempotency guard in `src/lib/auth.ts`. Re-verified: single
+   message, "Couldn't reach GitHub" occurs exactly once.
+4. **Mail Save draft threw NotFoundError in a fresh profile (R4).**
+   `arknetz-mail` v1 was opened by inbox.ts (`messages` only) and
+   compose.ts (`drafts` only); the panel opens the inbox first, so
+   `drafts` never existed. Fix: shared `openMailDb()`
+   (`src/lib/mail/mail-db.ts`, v2, creates whichever store is
+   missing), used by both modules. Re-verified fresh-profile: "Draft
+   saved locally.", CC-only draft listed back; migration check:
+   simulated v0.5.1 v1 DB upgrades to v2 with both stores, old row
+   kept, draft saves.
+Everything else holds: Rust login commands (cargo check exit 0,
+`cargo test --offline --lib` 2 passed / 0 failed / 2 ignored),
+dropdown topbar (44×44 button, 57–60px one-row bar, Guest pill
+whole, 0 sub-44px targets, selection lands Mail h2 at 185.8px vs
+bar bottom 56.8px, desktop 1280 untouched), IndexedDB stores (all 5
+DBs exist; `arknetz-streaming` appears after Watch mounts), Wayback
+(both snapshots render with dates), strict parseTimestamp, hunt
+2/3/4 regressions (all 16 panels at 360 and 1280: h2 below bar, no
+overflow, zero console errors; scrollY 0; About nav; device-flow
+strip + Cancel). Non-regression observation (not fixed): each
+Save/Send click mints a new `draftId`, so saving twice stores two
+identical draft rows — pre-existing, small follow-up.
+Tests: 7 new (`hunt 6 (R1–R4)` in tos/viewer/auth/mail). Env repair
+(VM reset): libzstd1 downgraded to stock first, -dev packages
+reinstalled, patched .so restored from backup (md5 `6539c4a4…`).
+
+### TASK 2A — Offline media (hunt-5 P3): BUILT
+
+Candidate blocker was CORS on IA media bytes — verified live with
+curl 2026-11-29: `archive.org/download/<item>/<file>` returns
+`Access-Control-Allow-Origin: *`, so plain WebView fetch passes; no
+Rust command needed. (IA 503s in this VM are egress throttling, not
+a CORS block.)
+- New `src/lib/viewer/media-cache.ts`: `MediaCache` (IndexedDB
+  `arknetz-media-cache`, memory fallback), keyed by URL, 10 MB
+  per-file cap, 50 MB total cap with LRU eviction;
+  `collectMediaForBundle()` (cache hits, then fetch-and-cache;
+  failures never throw, hotlinks skipped with plain-English
+  reasons); `prefetchSiteMedia()` (best-effort, never blocks
+  render).
+- Wiring: `src/lib/panels.ts` (Offline panel takes
+  `mediaCache`/`mediaFetchFn`/`onOpenOfflineBundle`; Save fetches
+  missing media instead of packing `[]`; new Open button — the
+  view-model action previously had no button at all), `src/main.ts`
+  (shell-wide cache, prefetch on view, open-bundle handler with
+  blob-URL lifecycle/revocation).
+- Render gap fixed: `renderOfflineSite` rewrote media to
+  `arknetz://offline/…` URLs the browser cannot fetch. Fixed with
+  `createOfflineBlobUrls()`/`rewriteOfflineDoc()` in
+  `src/lib/viewer/offline.ts` + allowing app-created `blob:` URLs in
+  `isSafeUrl` (`src/lib/inline.ts`).
+- Proof (headless Chrome, stub PNG standing in for IA): fetch → IDB
+  cache → pack (1 cached / 0 missing) → open → blob: URL → shared
+  renderer → `<img complete: true, naturalWidth: 1>`, image really
+  renders; `arknetz-media-cache` DB present.
+
+### TASK 2A — Hunt-5 judgement calls, re-examined
+
+- Address bar + Go: KEPT. Top chrome ≈170px, 5 buttons above fold;
+  hiding saves ~60px but makes navigation 2 taps.
+- Brand at 360px: WAS still crappy, FIXED. Zoom proved
+  "ArkNetzWebWea" + cut 'v', no ellipsis. Short brand `ArkNetz` at
+  ≤380px (`src/index.html`, `src/styles.css`); full name above
+  that. Verified whole at 360.
+- Editor "More" menu: NOT built. Publish visible at top 246px, one
+  tap; bar already tidy (the 150 counted controls are per-block
+  toolbars).
+- P2P doubled heading: FIXED. Was title ×3 ("P2P" + "Peer-to-peer
+  (optional)" + paragraph lead). Now "What it does" with trimmed
+  lead (`src/lib/p2p/panel.ts:91`).
+- One-tap poll failure: left alone. `pollDeviceToken` re-read —
+  `slow_down` honored, retry to deadline, network failure ends
+  sign-in by design; no defect in the retry path.
+
+### TASK 2A — Unverified surfaces sweep
+
+All 17 panels probed live at 412px (plus 360/390/1280 baselines):
+zero console/page errors, zero horizontal overflow, every h2 below
+the topbar. Verified in code and where possible live: peer-ad 1h
+TTL, sealed X25519 signaling, glare rule, 16 KiB chunked transfer +
+SHA-256, toggles off by default, peer-ID rotation, diagnostics line
+live with all 9 STUN servers; collab 30s→"(away)"/5min prune + LWW
+merge; mail lists `expand()` + sealed archive; drive
+backups/dedup/>10MB chunking; comments depth-cap-4 +
+`comments.moderate` flag + sub-moderation parse; `formatViewPing` +
+Strict Offline suppression; metadata cards ~150B (correction: no
+MiniSearch dependency — home-grown index "in the MiniSearch
+style"). **Two gaps found, NOT built** (file:line evidence in
+`sweep-a/SWEEP-A-RESULTS.md`): PooledDrive view exists but is never
+referenced by `panels.ts`/`main.ts`; sub-delegation logic + view
+model exist but no caller in `src/` — honest-copy fix only
+(Domains panel now says "no in-app screen for it yet"). Multi-root
+peering does not exist anywhere (single configurable root only).
+Tests: 11 new + new assertions.
+
+### TASK 2B — Error/empty-state copy + performance
+
+- New shared rule `src/lib/friendly-error.ts`:
+  `friendlyErrorMessage(err, service)` — bare network failures →
+  "Couldn't reach <service> — check your connection and try
+  again."; bare reason codes and raw JS exception shapes → a plain
+  retry sentence, never raw text; already-plain messages pass
+  through byte-identical.
+- ~40 messages changed across 14 source files (old → new +
+  file:line in `sweep-b/SWEEP-B-RESULTS.md`): panels.ts all 12
+  verbatim `e.message` status catches now use the helper; domain
+  check no longer appends "(Failed to fetch)"; bare empties fixed
+  (Trending/Newly updated, Streaming via STREAMING_COPY, Drive "No
+  vault open yet", search no-results); main.ts reader/mail-send/IA
+  failures; claim path (`site-repo.ts`, `domains.ts`,
+  `claim-watcher.ts`, `deep-link.ts`) via `githubFetchDetail()` —
+  no raw fetch text can reach the claim status line; Calls (5 bare
+  failures now what/why/next-step as CALLS_*_COPY constants;
+  screen-capture no longer embeds raw NotAllowedError); editor
+  (HTML import, Leave, image processing, ia_not_linked, 8 limit
+  notices gained a next step); IA settings, account-switch,
+  mirror-failover, domain-refusal fallbacks. Checked clean,
+  unchanged: sign-in (hunt 5), Wayback (hunt 5), collab-join /
+  Drive-no-token / claim-signed-out refusals, Stats, Moderation,
+  Comments, Backends ToS, mail validation, IA 403/wrong-passphrase/
+  no-keys, P2P/Calls no-peer/no-WebRTC/mixer-trust copy.
+- Tests: 13 new + 1 updated backends-panel assertion
+  (old-string-gone / new-string-present pattern).
+- Performance measured, no regression, no fix needed: dist/ 4.85 →
+  4.92 MB (mostly media-cache + helper/tests); transferred on load
+  1.49 MB / 106 resources; FCP median 268 → 304 ms (benchmark
+  0.4.0: 324 ms); panel switches desktop 5–55 ms, 360px 17–30 ms;
+  typing 15.9 → 17.2 ms (frame-bound, at parity); menu open 11.8 →
+  11.2 ms; 0 console errors. One spike run (71–124 ms) proven to
+  be CPU contention (load avg 5.59, siblings running batteries),
+  not a regression.
+
+### Battery + push
+
+- **861 pass, 0 fail** (`npm test`: `tsc` + `node --test
+  dist/tests/*.test.js`; 830 at v0.5.1 → +31: 7 regression + 11
+  sweep-A + 13 sweep-B). Coordinator re-ran the battery on the
+  final tree: 861/0. `cargo check --offline` exit 0 (one
+  pre-existing warning: `let mut builder`, lib.rs:152);
+  `cargo test --offline --lib` 2 passed / 0 failed / 2 ignored.
+- Pushed to `PropTheRtRevDrSirStanleyG05/ArkNetzWebWeaver` main in
+  three commits (regression fixes; sweep-A offline media +
+  judgement calls + surfaces; sweep-B copy/perf + shared files) +
+  this record. No release, no version bump, keystore untouched,
+  dist/ not tracked, no .github/workflows file touched.
+  Live head after push: `fc78f6a3` (commit 3 of 3; commit 1
+  `3f19d768`, commit 2 `9d84f436`); this record follows as a
+  docs-only commit on top.
+
+### Still needs Stanley's phone
+
+Real IA bytes through the new media cache; opening a phone-saved
+bundle; sign-in end to end (`__TAURI__.core.invoke` hop); dropdown
+on the Pixel; Continue Watching / My List on a real reload; live
+Time Machine lookup; live domain claim; collab/mail/vault/two-device
+call with real peers; any real P2P connection (no RTCPeerConnection
+in this VM); APK install of a build containing these fixes (none
+built here — no `tauri build` was run).
