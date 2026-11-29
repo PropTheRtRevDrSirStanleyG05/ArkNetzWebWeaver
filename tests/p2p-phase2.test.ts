@@ -123,6 +123,10 @@ function panelDeps(overrides: Partial<P2PPanelDeps> = {}): P2PPanelDeps {
 test("p2p-phase2: panel renders all-off by default, with the privacy note + diagnostics", () => {
   const html = renderP2PPanelHtml(panelDeps());
   assert.match(html, /Turn on peer-to-peer/);
+  // Hunt 6: the intro heading must not repeat the panel title —
+  // "P2P" followed by "Peer-to-peer (optional)" read as doubled.
+  assert.match(html, /<h3>What it does<\/h3>/);
+  assert.doesNotMatch(html, /Peer-to-peer \(optional\)/);
   assert.match(html, /aria-pressed="false"/);
   // Every feature toggle is present and disabled while the master is off.
   for (const id of [

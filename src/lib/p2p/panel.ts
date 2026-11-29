@@ -84,8 +84,12 @@ export function renderP2PPanelHtml(deps: P2PPanelDeps): string {
   const masterOn = settings.enabled;
 
   const intro = section(
-    "Peer-to-peer (optional)",
-    `<p>Peer-to-peer is an optional accelerator under the features you already have. When it is on, this device talks directly to other ArkNetz devices over encrypted WebRTC data channels; when it is off — the default — everything works exactly as before over GitHub. GitHub stays the fallback and the source of truth either way: a peer that cannot be reached, or a transfer that fails, silently falls back to the repo.</p>` +
+    // Hunt 6: the old heading here repeated the panel title
+    // ("P2P" + "Peer-to-peer (optional)") and the paragraph then
+    // repeated it a third time ("Peer-to-peer is an optional
+    // accelerator…"). The heading now names the section's content.
+    "What it does",
+    `<p>When it is on, this device talks directly to other ArkNetz devices over encrypted WebRTC data channels; when it is off — the default — everything works exactly as before over GitHub. GitHub stays the fallback and the source of truth either way: a peer that cannot be reached, or a transfer that fails, silently falls back to the repo.</p>` +
       `<p><button id="an-p2p-toggle-master" type="button" aria-pressed="${masterOn}">${masterOn ? "Turn off peer-to-peer" : "Turn on peer-to-peer"}</button></p>` +
       `<p class="an-note">All of peer-to-peer is off by default. Turning on the master switch alone changes nothing — each feature below is a separate opt-in.</p>`,
   );

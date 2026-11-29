@@ -452,21 +452,56 @@ export function openBundle(bytes: Uint8Array): OpenedBundle {
  *  its original hotlink, and is listed in `unavailable` with its reason
  *  so the reader sees why it is offline instead of a silent blank. */
 export function renderOfflineSite(bundle: OpenedBundle): { html: string; unavailable: Array<{ hotlink: string; reason: string }> } {
+  return { html: renderSiteDocument(rewriteOfflineDoc(bundle, bundle.mediaUrls)), unavailable: bundle.unavailable };
+}
+
+/** The document of an opened bundle with its media srcs swapped to
+ *  the URLs in `urlMap` (hotlink -> URL). renderOfflineSite uses the
+ *  bundle's arknetz://offline/ map; the shell passes blob: URLs from
+ *  createOfflineBlobUrls so the shared renderer emits <img> srcs the
+ *  browser can actually load — an arknetz:// URL is safe for the
+ *  renderer but is not a scheme the browser fetches. */
+export function rewriteOfflineDoc(bundle: OpenedBundle, urlMap: Map<string, string>): SiteDocument {
   const rewrite = (block: BlockNode): BlockNode => {
     const out: BlockNode = { ...block };
-    if (out.src && bundle.mediaUrls.has(out.src)) out.src = bundle.mediaUrls.get(out.src)!;
-    if (out.poster && bundle.mediaUrls.has(out.poster)) out.poster = bundle.mediaUrls.get(out.poster)!;
+    if (out.src && urlMap.has(out.src)) out.src = urlMap.get(out.src)!;
+    if (out.poster && urlMap.has(out.poster)) out.poster = urlMap.get(out.poster)!;
     if (out.items) out.items = out.items.map(rewrite);
     if (out.columns) out.columns = out.columns.map((col) => col.map(rewrite));
     return out;
   };
-  const doc: SiteDocument = {
+  return {
     ...bundle.doc,
     header: (bundle.doc.header ?? []).map(rewrite),
     blocks: bundle.doc.blocks.map(rewrite),
     footer: (bundle.doc.footer ?? []).map(rewrite),
   };
-  return { html: renderSiteDocument(doc), unavailable: bundle.unavailable };
+}
+
+/** Blob URLs for every cached media file in an opened bundle, keyed
+ *  by hotlink — the form the shared renderer can emit and the browser
+ *  can load. The bytes live in this page (URL.createObjectURL), so
+ *  the image renders with zero internet. Returns an empty map where
+ *  blob URLs do not exist; callers must revoke the URLs with
+ *  revokeOfflineBlobUrls when the bundle is closed, or the bytes stay
+ *  allocated. */
+export function createOfflineBlobUrls(bundle: OpenedBundle): Map<string, string> {
+  const urls = new Map<string, string>();
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return urls;
+  for (const m of bundle.manifest.media ?? []) {
+    if (m.status !== "cached" || !m.path) continue;
+    const data = bundle.files.get(m.path);
+    if (!data) continue;
+    const blob = new Blob([data as unknown as BlobPart], { type: m.mime || "application/octet-stream" });
+    urls.set(m.hotlink, URL.createObjectURL(blob));
+  }
+  return urls;
+}
+
+/** Release blob URLs created by createOfflineBlobUrls. */
+export function revokeOfflineBlobUrls(urls: Map<string, string>): void {
+  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+  for (const url of urls.values()) URL.revokeObjectURL(url);
 }
 
 /** One-line human summary of a bundle, for the Save/Open UI. */

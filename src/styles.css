@@ -8,6 +8,15 @@ html{overflow-x:clip}
 body:focus{outline:none}
 .an-topbar{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.5rem 1rem;background:#111827;color:#fff;flex-wrap:wrap;position:sticky;top:0;z-index:50}
 .an-brand{font-weight:700;flex-shrink:0}
+/* Hunt 6: at ≤380px the full brand clipped mid-glyph ("ArkNetzWebWea"
+   + a cut 'v') with no visible ellipsis, because the Guest pill +
+   Sign in button + menu leave ~136px. The short brand fits whole
+   with room to spare; the full name returns above 380px. */
+.an-brand-short{display:none}
+@media (max-width:380px){
+  .an-brand-full{display:none}
+  .an-brand-short{display:inline}
+}
 .an-account{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;justify-content:flex-end;min-width:0;flex:1}
 #guest-badge{background:#374151;border-radius:999px;padding:.15rem .6rem;font-size:.85rem;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 #signin-btn{white-space:normal;text-align:left}

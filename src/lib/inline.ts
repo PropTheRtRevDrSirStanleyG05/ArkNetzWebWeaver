@@ -29,7 +29,12 @@ const URL_HOSTS = new Set([
 ]);
 
 /** URL safety, shared by the renderer and the link formatter: only
- *  https: to the allow-listed hosts, arknetz: deep links, or a
+ *  https: to the allow-listed hosts, arknetz: deep links, blob: object
+ *  URLs the app itself created (hunt 6: an opened .arknetz bundle's
+ *  embedded media is rendered through blob: URLs from
+ *  createOfflineBlobUrls — a blob: URL names bytes this page created,
+ *  same-origin and unguessable, so a site document cannot craft one
+ *  that points anywhere else), or a
  *  data:image/png|jpeg|gif|webp;base64 URL (the HTML importer's
  *  image allow-list — embedded bytes, never a remote fetch). SVG
  *  data: URLs stay refused: an SVG document can carry script. The
@@ -53,6 +58,7 @@ export function isSafeUrl(url: string): boolean {
   try {
     const u = new URL(url);
     if (u.protocol === "arknetz:") return true;
+    if (u.protocol === "blob:") return true;
     if (u.protocol !== "https:") return false;
     return URL_HOSTS.has(u.hostname);
   } catch {

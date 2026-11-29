@@ -43,6 +43,11 @@ test("multiple marks nest deterministically and empty ranges are no-ops", () => 
 test("links are allow-listed: IA and arknetz: pass, javascript: and trackers are dropped", () => {
   assert.equal(isSafeUrl("https://archive.org/download/i/f.webp"), true);
   assert.equal(isSafeUrl("arknetz://a.zine/page"), true);
+  // Hunt 6: blob: URLs the app itself created (opened .arknetz
+  // bundles render embedded media through them) are safe — they name
+  // bytes this page created, same-origin and unguessable, so a site
+  // document cannot craft one that points anywhere else.
+  assert.equal(isSafeUrl("blob:https://tauri.localhost/550e8400-e29b-41d4-a716-446655440000"), true);
   assert.equal(isSafeUrl("javascript:alert(1)"), false);
   assert.equal(isSafeUrl("https://tracker.example/x"), false);
   const linked = setLink(runsFromText("click here"), 0, 5, "https://archive.org/download/i/f.webp");
