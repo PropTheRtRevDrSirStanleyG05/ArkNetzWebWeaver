@@ -108,6 +108,13 @@ function tauriCore(): TauriCore["core"] | null {
  *  unchanged, including the exact GitHub error strings
  *  (device_flow_disabled, expired_token, …). */
 export function friendlySignInError(message: string): string {
+  // Hunt 6: idempotent. The sign-in path applies this at both the call
+  // site (requestDeviceCode / pollDeviceToken / fetchGithubUser) and
+  // the main.ts catch, so a second application must be a no-op — the
+  // friendly text itself contains "Failed to fetch" (inside "(The
+  // network said: …)"), which used to make the regex below re-match
+  // and nest the whole message inside itself a second time.
+  if (message.startsWith("Couldn't reach GitHub")) return message;
   if (/failed to fetch|networkerror|network request failed|load failed|failed to load/i.test(message)) {
     return (
       "Couldn't reach GitHub — check your connection, then tap “Sign in with GitHub” again. " +

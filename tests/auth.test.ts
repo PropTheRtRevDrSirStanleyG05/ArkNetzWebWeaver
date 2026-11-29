@@ -342,6 +342,12 @@ test("hunt 5: friendlySignInError translates bare browser network errors and lea
   );
 });
 
+test("hunt 6 (R3): friendlySignInError is idempotent — the composed sign-in path applies it twice", () => {
+  const once = friendlySignInError("Failed to fetch");
+  assert.equal(friendlySignInError(once), once);
+  assert.equal((once.match(/Couldn't reach GitHub/g) ?? []).length, 1);
+});
+
 test("hunt 5: fetchGithubUser turns a dropped connection into a friendly message, not a bare Failed to fetch", async () => {
   const throwingFetch = (async () => {
     throw new Error("Failed to fetch");

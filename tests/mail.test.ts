@@ -60,6 +60,7 @@ import {
 } from "../src/lib/mail/delivery.js";
 import {
   buildMailArchiveRecord,
+  createIndexedDBMailStore,
   createMemoryMailStore,
   Inbox,
   normaliseSubject,
@@ -67,6 +68,7 @@ import {
 } from "../src/lib/mail/inbox.js";
 import {
   buildMailFromDraft,
+  createIndexedDBDraftStore,
   createMemoryDraftStore,
   newDraft,
   replyDraft,
@@ -75,6 +77,13 @@ import {
   validateDraft,
   validateMailAddress,
 } from "../src/lib/mail/compose.js";
+import {
+  MAIL_DB_NAME,
+  MAIL_DB_VERSION,
+  MAIL_DRAFTS_STORE,
+  MAIL_MESSAGES_STORE,
+  openMailDb,
+} from "../src/lib/mail/mail-db.js";
 import {
   createTeamInbox,
   gateTeamMailRead,
@@ -1301,4 +1310,20 @@ test("mail-ui: thread view model maps messages with attachments and unread flags
 test("mail-ui: the protocol-only notice states the boundary plainly", () => {
   assert.ok(MAIL_ONLY_PROTOCOL_NOTICE.includes("cannot email a Gmail"));
   assert.ok(MAIL_ONLY_PROTOCOL_NOTICE.includes("user@custom.domain"));
+});
+
+test("hunt 6 (R4): mail inbox + draft stores share one database opener (one DB, both stores)", () => {
+  // The two stores used to open `arknetz-mail` v1 separately with one
+  // store each, so whichever opened first stranded the other and every
+  // draft save threw NotFoundError in a fresh profile. They now share
+  // openMailDb at v2, which creates both stores if either is missing.
+  assert.equal(MAIL_DB_NAME, "arknetz-mail");
+  assert.equal(MAIL_DB_VERSION, 2);
+  assert.equal(MAIL_MESSAGES_STORE, "messages");
+  assert.equal(MAIL_DRAFTS_STORE, "drafts");
+  // Node has no IndexedDB: the shared opener and both factories throw
+  // the same clean error instead of touching the network or a store.
+  assert.throws(() => openMailDb(), /IndexedDB is not available/);
+  assert.throws(() => createIndexedDBMailStore(), /IndexedDB is not available/);
+  assert.throws(() => createIndexedDBDraftStore(), /IndexedDB is not available/);
 });

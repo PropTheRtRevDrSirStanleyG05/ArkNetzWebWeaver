@@ -13,6 +13,7 @@
 
 import { openMail } from "./crypto.js";
 import { buildCloseIssueCall } from "./delivery.js";
+import { MAIL_MESSAGES_STORE, openMailDb } from "./mail-db.js";
 import {
   type EncryptedMailEnvelope,
   type MailAddress,
@@ -51,25 +52,16 @@ export function createMemoryMailStore(): MailStore {
   };
 }
 
-const IDB_DB = "arknetz-mail";
-const IDB_STORE = "messages";
+const IDB_STORE = MAIL_MESSAGES_STORE;
 
 export function createIndexedDBMailStore(): MailStore {
   if (typeof indexedDB === "undefined") {
     throw new Error("IndexedDB is not available in this environment");
   }
-  const open = (): Promise<IDBDatabase> =>
-    new Promise((resolve, reject) => {
-      const req = indexedDB.open(IDB_DB, 1);
-      req.onupgradeneeded = () => {
-        const store = req.result.createObjectStore(IDB_STORE, {
-          keyPath: "messageId",
-        });
-        store.createIndex("folder", "folder", { unique: false });
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+  // Hunt 6 (R4): one shared opener for `arknetz-mail` (mail-db.ts) —
+  // the inbox and draft stores live in the same database, so opening
+  // here must never strand the drafts store (or vice versa).
+  const open = (): Promise<IDBDatabase> => openMailDb();
   const record = (m: StoredMail): Record<string, unknown> => ({
     ...m,
     messageId: m.envelope.messageId,

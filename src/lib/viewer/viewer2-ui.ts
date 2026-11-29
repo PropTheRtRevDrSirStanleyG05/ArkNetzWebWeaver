@@ -10,7 +10,7 @@ import { bundleSummary } from "./offline.js";
 import type { SiteStats, TelemetrySettings } from "./stats.js";
 import { statsSummary } from "./stats.js";
 import type { Series } from "./streaming.js";
-import { continueWatchingList, heroCarouselOrder, listMyList, seasonOptions } from "./streaming.js";
+import { continueWatchingList, formatTimestamp, heroCarouselOrder, listMyList, seasonOptions } from "./streaming.js";
 import type { MyListStore, ProgressStore } from "./streaming.js";
 
 export const OFFLINE_COPY = {
@@ -159,18 +159,48 @@ export async function streamingViewModel(
   }));
   const cw = await continueWatchingList(progressStore, catalog);
   const myListSeries = await listMyList(myListStore, catalog);
+  // Hunt 6 (R2): the panel is called with an empty catalog (no catalog
+  // exists in the app yet), and both helpers above drop stored entries
+  // that are not in the catalog — so a saved position / My List entry
+  // persisted in IndexedDB but could never be shown. Fall back to the
+  // raw stored records for anything the catalog did not cover: the id
+  // is the only title there is, and the resume label / percent come
+  // straight from the stored record.
+  const cwIds = new Set(cw.map((c) => c.episode.id));
+  const fallbackCw = (await progressStore.getAll())
+    .filter((p) => !p.watched && p.positionSeconds > 0 && !cwIds.has(p.episodeId))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map((p) => ({
+      seriesId: p.episodeId,
+      seriesTitle: p.episodeId,
+      episodeId: p.episodeId,
+      episodeTitle: p.episodeId,
+      resumeLabel: `${STREAMING_COPY.resumePrefix} ${formatTimestamp(p.positionSeconds)}`,
+      percent: p.durationSeconds > 0 ? Math.round((p.positionSeconds / p.durationSeconds) * 100) : 0,
+    }));
+  const myListIds = new Set(myListSeries.map((s) => s.id));
+  const fallbackMyList = (await myListStore.getAll())
+    .filter((e) => !myListIds.has(e.seriesId))
+    .sort((a, b) => b.addedAt - a.addedAt)
+    .map((e) => ({ seriesId: e.seriesId, title: e.seriesId, poster: null as string | null }));
   return {
     hero,
     seriesRows,
-    continueWatching: cw.map((c) => ({
-      seriesId: c.series.id,
-      seriesTitle: c.series.title,
-      episodeId: c.episode.id,
-      episodeTitle: c.episode.title,
-      resumeLabel: `${STREAMING_COPY.resumePrefix} ${c.resume.formatted}`,
-      percent: c.resume.percent,
-    })),
-    myList: myListSeries.map((s) => ({ seriesId: s.id, title: s.title, poster: s.poster ?? null })),
+    continueWatching: [
+      ...cw.map((c) => ({
+        seriesId: c.series.id,
+        seriesTitle: c.series.title,
+        episodeId: c.episode.id,
+        episodeTitle: c.episode.title,
+        resumeLabel: `${STREAMING_COPY.resumePrefix} ${c.resume.formatted}`,
+        percent: c.resume.percent,
+      })),
+      ...fallbackCw,
+    ],
+    myList: [
+      ...myListSeries.map((s) => ({ seriesId: s.id, title: s.title, poster: s.poster ?? null })),
+      ...fallbackMyList,
+    ],
     copy: STREAMING_COPY,
   };
 }

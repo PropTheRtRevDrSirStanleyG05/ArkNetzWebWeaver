@@ -14,11 +14,10 @@
 // (panel switching, back/forward, edit toggle) travels with them, and
 // panels.ts buildNav keeps re-rendering into the moved #panel-nav.
 //
-// Wiring: index.html calls initTopMenu() from an inline module script
-// (main.ts is owned by another agent this hunt). A later main.ts
-// wiring must call the same init — the call is idempotent, so a
-// double wire is harmless, but the inline script should then be
-// removed to keep one owner.
+// Wiring: src/main.ts calls initTopMenu() once at startup (the hunt-5
+// inline module script in index.html was removed when that wiring
+// landed, so main.ts is the single owner). The call is idempotent, so
+// a second init is harmless.
 
 export interface TopMenuOptions {
   /** #topmenu-btn — the 44px trigger in the topbar. */

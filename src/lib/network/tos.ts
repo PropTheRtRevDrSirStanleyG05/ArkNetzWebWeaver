@@ -126,6 +126,69 @@ export function createMemoryTosStore(): TosStore & {
   };
 }
 
+/** localStorage key for the persisted acceptance map (accountId -> acceptance). */
+export const TOS_STORAGE_KEY = "arknetz-tos-acceptances";
+
+/**
+ * Hunt 6 (R1): a ToS store that survives a full page reload.
+ *
+ * The panel promises the acceptance is "recorded on this device" and
+ * "stored with the date and time, on your own device" — but the mount
+ * used to build a memory store, so a reload rebuilt PanelState and the
+ * acceptance evaporated (the Accept button came back). This store
+ * writes through to localStorage and reads from it, so a fresh mount
+ * (a reload, or a second store instance) sees the same acceptance.
+ * The in-memory map is kept as well: writes always land there first,
+ * so the current session keeps working when localStorage is missing
+ * or refuses a write (Node/tests, private mode, corrupt stored JSON
+ * — all degrade to the memory store without throwing).
+ */
+export function createPersistentTosStore(): TosStore & {
+  peek(accountId: string): TosAcceptance | null;
+} {
+  const memory = createMemoryTosStore();
+  let storage: Storage | null = null;
+  try {
+    storage =
+      typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    storage = null;
+  }
+  if (!storage) return memory;
+  const readStored = (): Record<string, TosAcceptance> => {
+    try {
+      const raw = storage!.getItem(TOS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      return parsed as Record<string, TosAcceptance>;
+    } catch {
+      return {};
+    }
+  };
+  const writeStored = (all: Record<string, TosAcceptance>): void => {
+    try {
+      storage!.setItem(TOS_STORAGE_KEY, JSON.stringify(all));
+    } catch {
+      // Best-effort only — the memory map already has the acceptance.
+    }
+  };
+  return {
+    async getAcceptance(accountId) {
+      return memory.peek(accountId) ?? readStored()[accountId] ?? null;
+    },
+    async setAcceptance(acceptance) {
+      await memory.setAcceptance(acceptance);
+      const all = readStored();
+      all[acceptance.accountId] = acceptance;
+      writeStored(all);
+    },
+    peek(accountId) {
+      return memory.peek(accountId) ?? readStored()[accountId] ?? null;
+    },
+  };
+}
+
 /** Record a creator's one-click acceptance, timestamped, per account. */
 export async function recordAcceptance(
   store: TosStore,
