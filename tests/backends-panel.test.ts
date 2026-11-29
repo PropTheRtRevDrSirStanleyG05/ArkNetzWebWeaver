@@ -90,7 +90,10 @@ test("backends-panel: mirror attempts render the failover summary", () => {
     ],
   });
   assert.match(html, /Loaded from gl:alice\/site\/site\.json\.zst after 1 mirror\(s\) failed/);
-  assert.match(html, /Failed to fetch/);
+  // Hunt 6: the failed mirror's raw "Failed to fetch" is gone — the
+  // list says in plain words that the mirror could not be reached.
+  assert.doesNotMatch(html, /Failed to fetch/);
+  assert.match(html, /could not be reached/);
   assert.doesNotMatch(html, /No site has loaded through mirrors yet/);
 });
 

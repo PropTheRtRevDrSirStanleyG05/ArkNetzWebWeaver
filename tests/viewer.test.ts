@@ -11,11 +11,15 @@ import {
   bundleSummary,
   collectMediaRefs,
   crc32,
+  createOfflineBlobUrls,
   openBundle,
   packSiteOffline,
   parseZip,
   renderOfflineSite,
+  revokeOfflineBlobUrls,
+  rewriteOfflineDoc,
 } from "../src/lib/viewer/offline.js";
+import { renderSiteDocument } from "../src/lib/renderer.js";
 import {
   buildDailyViewPing,
   buildStatsYml,
@@ -178,6 +182,37 @@ test("offline: open with zero network — render uses only embedded bytes", () =
   assert.equal(opened.unavailable[0]!.hotlink, VIDEO);
   assert.equal(collectMediaRefs(sampleDoc()).length, 2);
   assert.match(bundleSummary(packed), /1 saved offline, 1 not included/);
+});
+
+// Hunt 6: the bundle's embedded media must actually RENDER when the
+// bundle is opened — arknetz://offline/ URLs are safe for the
+// renderer but are not a scheme the browser fetches, so the shell
+// swaps them for blob: URLs (createOfflineBlobUrls) and the shared
+// renderer emits those. A blob: src that the renderer dropped would
+// be a silent blank image.
+test("offline: opened bundle renders its cached media through blob: URLs", () => {
+  const posterBytes = new TextEncoder().encode("fake-webp-bytes");
+  const packed = packSiteOffline(sampleDoc(), [
+    { hotlink: POSTER, bytes: posterBytes, mime: "image/webp" },
+    { hotlink: VIDEO, bytes: new Uint8Array([0, 1, 2, 3]), mime: "video/mp4" },
+  ]);
+  const opened = openBundle(packed.bytes);
+  const blobUrls = createOfflineBlobUrls(opened);
+  assert.equal(blobUrls.size, 2);
+  assert.match(blobUrls.get(POSTER)!, /^blob:/);
+  assert.match(blobUrls.get(VIDEO)!, /^blob:/);
+  const doc = rewriteOfflineDoc(opened, blobUrls);
+  const img = doc.blocks.find((b) => b.type === "img")!;
+  const video = doc.blocks.find((b) => b.type === "video")!;
+  assert.equal(img.src, blobUrls.get(POSTER));
+  assert.equal(video.src, blobUrls.get(VIDEO));
+  assert.equal(video.poster, blobUrls.get(POSTER));
+  // The shared renderer keeps blob: srcs (isSafeUrl allows them) —
+  // the opened page's <img> really points at the embedded bytes.
+  const html = renderSiteDocument(doc);
+  assert.match(html, /src="blob:/);
+  assert.doesNotMatch(html, /archive\.org\/download\/demo-item/);
+  revokeOfflineBlobUrls(blobUrls);
 });
 
 test("offline: validation errors — not a zip, plain zip, bad version, corrupt manifest, missing site.json, bad CRC", () => {
@@ -508,4 +543,30 @@ test("viewer2-ui: streaming + offline view models are pure data, no DOM", async 
   assert.equal(ovm.domain, "cinema.orion");
   assert.equal(ovm.missingMedia, 2);
   assert.equal(ovm.actions[0]!.label, "Save site offline");
+});
+
+test("hunt 6 (R2): streaming view model shows stored progress + My List with an empty catalog", async () => {
+  const progress = createMemoryProgressStore();
+  const myList = createMemoryMyListStore();
+  await saveProgress(progress, "episode-3", 862, 3600);
+  await addToMyList(myList, "demo-series");
+  const vm = await streamingViewModel([], progress, myList);
+  assert.equal(vm.continueWatching.length, 1);
+  assert.equal(vm.continueWatching[0]!.episodeId, "episode-3");
+  assert.equal(vm.continueWatching[0]!.resumeLabel, "Resume at 14:22");
+  assert.equal(vm.continueWatching[0]!.percent, 24);
+  assert.equal(vm.myList.length, 1);
+  assert.equal(vm.myList[0]!.seriesId, "demo-series");
+  assert.equal(vm.myList[0]!.title, "demo-series");
+});
+
+test("hunt 6 (R2): catalog matches are not duplicated by the fallback", async () => {
+  const catalog = sampleCatalog();
+  const progress = createMemoryProgressStore();
+  const myList = createMemoryMyListStore();
+  await saveProgress(progress, "episode-3", 862, 7200);
+  await addToMyList(myList, "s2");
+  const vm = await streamingViewModel(catalog, progress, myList);
+  assert.equal(vm.continueWatching.length, 1);
+  assert.equal(vm.myList.length, 1);
 });

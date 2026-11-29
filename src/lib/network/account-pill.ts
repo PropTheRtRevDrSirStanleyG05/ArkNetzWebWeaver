@@ -14,6 +14,7 @@
 // the session, re-render panels).
 
 import { accountSwitcherPillView } from "./accounts-ui.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 import type { AccountKeyring, AccountProfile, AccountProvider } from "./accounts.js";
 
 /** What the pill needs from the keyring: a snapshot for the
@@ -154,7 +155,7 @@ export class AccountPill {
       // pill label, and the session all stay as they were. The
       // reason (e.g. keyring locked) is reported, never swallowed.
       this.deps.reportStatus?.(
-        `Could not switch accounts: ${err instanceof Error ? err.message : String(err)}`,
+        friendlyErrorMessage(err, "account switching"),
       );
       return;
     }

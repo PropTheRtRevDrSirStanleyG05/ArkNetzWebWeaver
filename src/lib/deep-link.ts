@@ -40,6 +40,7 @@
 
 import { GITHUB_OAUTH_REDIRECT_URI } from "./config.js";
 import { isValidDomain } from "./types.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 
 /** The OS-registered custom scheme. */
 export const DEEP_LINK_SCHEME = "arknetz";
@@ -201,7 +202,7 @@ export async function installDeepLinkListener(
   } catch (err) {
     return {
       status: "error",
-      reason: err instanceof Error ? err.message : String(err),
+      reason: friendlyErrorMessage(err, "deep links"),
     };
   }
 }

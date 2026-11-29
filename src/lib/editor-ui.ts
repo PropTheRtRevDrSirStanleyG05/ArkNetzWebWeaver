@@ -59,6 +59,7 @@ import type { CollabP2PHook } from "./collab/session.js";
 import { isTopHiddenBelowTopbar, scrollBelowTopbar } from "./scroll.js";
 import { describeConflict } from "./collab/types.js";
 import { buildSiteOpenedViewModel } from "./domains-ui.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import type { OpenedSite } from "./domains.js";
 import { plainText, renderInlineRuns, runsFromText, syncRunsFromText } from "./inline.js";
 import type { FormatPatch, InlineRun } from "./inline.js";
@@ -801,7 +802,7 @@ export class EditorUI {
     try {
       text = await file.text();
     } catch (err) {
-      this.setStatus(`HTML import failed — could not read “${file.name}”: ${err instanceof Error ? err.message : String(err)}`);
+      this.setStatus(`HTML import failed — could not read “${file.name}”: ${friendlyErrorMessage(err, "that file")}`);
       return;
     }
     const result = importHtml(text, { domain: this.editor.doc.domain });
@@ -938,7 +939,7 @@ export class EditorUI {
       );
     } catch (err) {
       this.renderCollab();
-      this.setStatus(`Leave failed: ${err instanceof Error ? err.message : String(err)} — the session may still be active; try leaving again.`);
+      this.setStatus(`Leave failed: ${friendlyErrorMessage(err, "the collaboration session")} — the session may still be active; try leaving again.`);
     }
   }
 
@@ -1486,7 +1487,7 @@ export class EditorUI {
         olBtn.setAttribute("aria-pressed", String(block.listStyle === "ol"));
         this.barButton(bar, "+ Item", "Add an item at the end of the list", () => {
           if (appendListItem(block)) this.afterChange();
-          else this.setStatus("List is full.");
+          else this.setStatus("List is full — remove an item before adding another.");
         });
         body.appendChild(bar);
         body.appendChild(this.listTableFormatBar(block));
@@ -1505,19 +1506,19 @@ export class EditorUI {
         bar.appendChild(label);
         this.barButton(bar, "+ Row", "Add a row at the bottom", () => {
           if (addTableRow(block)) this.afterChange();
-          else this.setStatus("Table is at the maximum number of rows.");
+          else this.setStatus("Table is at the maximum number of rows — remove a row before adding another.");
         });
         this.barButton(bar, "− Row", "Remove the last row", () => {
           if (removeTableRow(block)) this.afterChange();
-          else this.setStatus("A table keeps at least one row.");
+          else this.setStatus("A table keeps at least one row — delete the whole table instead.");
         });
         this.barButton(bar, "+ Column", "Add a column at the right", () => {
           if (addTableColumn(block)) this.afterChange();
-          else this.setStatus("Table is at the maximum number of columns.");
+          else this.setStatus("Table is at the maximum number of columns — remove a column before adding another.");
         });
         this.barButton(bar, "− Column", "Remove the last column", () => {
           if (removeTableColumn(block)) this.afterChange();
-          else this.setStatus("A table keeps at least one column.");
+          else this.setStatus("A table keeps at least one column — delete the whole table instead.");
         });
         const headerBtn = this.barButton(bar, "Header row", "Toggle the header row", () => {
           toggleTableHeader(block);
@@ -1620,18 +1621,18 @@ export class EditorUI {
     controls.className = "an-ed-bar";
     this.barButton(controls, "→", "Indent — make this item a child of the item above", () => {
       if (indentListItem(block, path)) this.afterChange();
-      else this.setStatus("Cannot indent the first item of a level.");
+      else this.setStatus("Cannot indent the first item of a level — indent the item below it instead.");
     });
     this.barButton(controls, "←", "Outdent — move this item up one level", () => {
       if (outdentListItem(block, path)) this.afterChange();
-      else this.setStatus("Top-level items cannot be outdented.");
+      else this.setStatus("Top-level items cannot be outdented — this item is already at the top level.");
     });
     this.barButton(controls, "+", "Add an item after this one", () => {
       if (insertListItem(block, path)) this.afterChange();
     });
     this.barButton(controls, "✕", "Remove this item", () => {
       if (removeListItem(block, path)) this.afterChange();
-      else this.setStatus("A list keeps at least one item.");
+      else this.setStatus("A list keeps at least one item — delete the whole list block instead.");
     });
     row.append(editable, controls);
     if (item.children && item.children.length > 0) {
@@ -1737,7 +1738,7 @@ export class EditorUI {
         );
       } catch (err) {
         this.setStatus(
-          `Image processing unavailable (${err instanceof Error ? err.message : String(err)}) — attaching the original file; it will be downscaled by the IA path instead.`,
+          `Image processing unavailable (${friendlyErrorMessage(err, "image processing")}) — attaching the original file; it will be downscaled by the IA path instead.`,
         );
       }
     }
@@ -1755,7 +1756,7 @@ export class EditorUI {
       attachMedia(thumbnail.blob, thumbnail.filename, keys, this.opts.iaQueue, this.opts.iaFetch, () => {});
     }
     if (media.status === "ia_not_linked") {
-      this.setStatus("ia_not_linked — link an Internet Archive account in Settings to enable stealth upload. Your file is shown locally for now; nothing was uploaded.");
+      this.setStatus("Internet Archive is not linked — link an account in Settings to enable stealth upload. Your file is shown locally for now; nothing was uploaded.");
       return;
     }
     this.setStatus(`Uploading “${uploadName}” to the Internet Archive in the background… (local preview kept until it succeeds)`);

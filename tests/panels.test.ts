@@ -94,9 +94,42 @@ test("panels: offline offers a real save button; domains lists the claim steps",
   const state = createPanelState();
   const offline = await renderPanelHtml(app, "offline", state, opts);
   assert.match(offline, /Save the current site offline/);
+  assert.match(offline, /Open an offline bundle/);
   const domains = await renderPanelHtml(app, "domains", state, opts);
   assert.match(domains, /Pick a domain/);
   assert.match(domains, /no account-age minimum/);
+  // Hunt 6: the panel promises sub-delegation management in its
+  // description but has no screen for it — it must say so plainly.
+  assert.match(domains, /no in-app screen for it yet/);
+});
+
+// Hunt 6: the Offline panel's summary counts media already in the
+// cache — with a cached poster the demo site with one image reports
+// "1 saved offline", and with no cache it reports 0, as before.
+test("panels: offline summary counts cached media; without a cache it packs 0 media", async () => {
+  const { MediaCache, createMemoryMediaCacheStore } = await import("../src/lib/viewer/media-cache.js");
+  const mediaDoc: SiteDocument = {
+    domain: "cinema.orion",
+    title: "Indie Cinema",
+    blocks: [
+      { type: "h1", text: "Welcome" },
+      { type: "img", src: "https://archive.org/download/demo-item/poster.webp", alt: "Poster" },
+    ],
+  };
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const noCache = await renderPanelHtml(app, "offline", createPanelState(), {
+    ...opts,
+    getCurrentDoc: (): SiteDocument => JSON.parse(JSON.stringify(mediaDoc)) as SiteDocument,
+  });
+  assert.match(noCache, /0 saved offline/);
+  const cache = new MediaCache(createMemoryMediaCacheStore());
+  await cache.put("https://archive.org/download/demo-item/poster.webp", new TextEncoder().encode("webp"), "image/webp");
+  const cached = await renderPanelHtml(app, "offline", createPanelState(), {
+    ...opts,
+    getCurrentDoc: (): SiteDocument => JSON.parse(JSON.stringify(mediaDoc)) as SiteDocument,
+    mediaCache: cache,
+  });
+  assert.match(cached, /1 saved offline/);
 });
 
 test("panels: domains renders the claim form (terms + claim button) and the exact signed-out refusal for guests", async () => {
@@ -317,4 +350,34 @@ test("panels: wayback still renders the exact ids wireWaybackPanel binds to", as
   assert.match(html, /id="an-wayback-btn"/);
   assert.match(html, /id="an-wayback-save-btn"/);
   assert.match(html, /id="an-wayback-results"/);
+});
+
+// ---------------------------------------------------------------------------
+// Hunt 6 sweep B: empty states say why + what to do next, never a bare
+// "nothing" that looks broken.
+// ---------------------------------------------------------------------------
+
+test("hunt 6: search empty states name the cause and the next step", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const html = await renderPanelHtml(app, "search", createPanelState(), opts);
+  assert.doesNotMatch(html, /<p>Nothing trending yet\.<\/p>/);
+  assert.doesNotMatch(html, /<p>Nothing new yet\.<\/p>/);
+  assert.match(html, /trending lists sites with comments or reactions in the last 7 days/);
+  assert.match(html, /new sites will appear here once the directory has entries/);
+});
+
+test("hunt 6: streaming empty states point at the next action", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const html = await renderPanelHtml(app, "streaming", createPanelState(), opts);
+  assert.doesNotMatch(html, /Nothing in progress — resume positions are stored locally in IndexedDB\./);
+  assert.doesNotMatch(html, /Your list is empty and private/);
+  assert.match(html, /start an episode and it will wait for you here/);
+  assert.match(html, /Add a series to keep it here/);
+});
+
+test("hunt 6: drive empty state tells the user how to open a vault", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const html = await renderPanelHtml(app, "drive", createPanelState(), opts);
+  assert.doesNotMatch(html, /No vault open yet\.<\/div>/);
+  assert.match(html, /No vault open yet — enter a repo, passphrase and token above, then tap Open vault\./);
 });

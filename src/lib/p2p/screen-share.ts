@@ -70,9 +70,11 @@ export class ScreenShareSession {
     try {
       stream = await this.devices.getDisplayMedia({ video: true, audio: false });
     } catch (err) {
+      // Hunt 6: the raw DOMException text ("NotAllowedError", …)
+      // is not actionable copy — say what happened and what to do.
       throw new ScreenShareUnavailableError(
         "capture-failed",
-        err instanceof Error ? `Screen capture failed: ${err.message}` : "Screen capture failed.",
+        "Screen capture failed — check the screen-recording permission for this app, then try again.",
       );
     }
     const tracks = stream.getVideoTracks();

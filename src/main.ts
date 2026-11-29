@@ -19,6 +19,7 @@ import {
 } from "./lib/viewer/app-bridge.js";
 import type { AppBridgeReplyTarget, AppSaveStore } from "./lib/viewer/app-bridge.js";
 import { buildAuthorizeUrl, completeOAuthCallback, completeDeviceSignIn, friendlySignInError, pollDeviceToken, randomState, requestDeviceCode, savePendingOAuthState, takePendingOAuthState } from "./lib/auth.js";
+import { friendlyErrorMessage } from "./lib/friendly-error.js";
 import { openExternalUrl } from "./lib/opener.js";
 import { addGithubAccount } from "./lib/network/accounts.js";
 import { attachMedia, IaUploadQueue } from "./lib/ia-media.js";
@@ -59,6 +60,14 @@ import { installDeepLinkListener, isOAuthCallbackUrl } from "./lib/deep-link.js"
 import { scrollBelowTopbar } from "./lib/scroll.js";
 import { mountPanels } from "./lib/panels.js";
 import { initTopMenu } from "./lib/topmenu.js";
+import {
+  MediaCache,
+  createIndexedDBMediaCacheStore,
+  createMemoryMediaCacheStore,
+  prefetchSiteMedia,
+  type MediaFetchBytesFn,
+} from "./lib/viewer/media-cache.js";
+import { revokeOfflineBlobUrls } from "./lib/viewer/offline.js";
 import { AccountPill } from "./lib/network/account-pill.js";
 import type { PillElement } from "./lib/network/account-pill.js";
 import type { AccountProfile, AccountProvider } from "./lib/network/accounts.js";
@@ -113,6 +122,35 @@ let accountPill: AccountPill | null = null;
 /** Rebuild the panel nav after sign-in/out (Moderation appears only
  *  for the Root Master). Set by mountPanels in init(). */
 let panelsRefreshNav: (() => void) | null = null;
+/** Switch panels from shell code (e.g. after opening an offline
+ *  bundle). Set by mountPanels in init(). */
+let showPanelFn: ((panelId: string) => void) | null = null;
+/** Hunt 6 — offline media cache: media bytes fetched when a site is
+ *  viewed or saved, keyed by URL (IndexedDB, memory fallback). One
+ *  instance for the shell's lifetime; created lazily so renderCurrent
+ *  can prefetch before init() builds the app object. */
+let mediaCacheInstance: MediaCache | null = null;
+function getMediaCache(): MediaCache {
+  if (!mediaCacheInstance) {
+    try {
+      mediaCacheInstance = new MediaCache(createIndexedDBMediaCacheStore());
+    } catch {
+      mediaCacheInstance = new MediaCache(createMemoryMediaCacheStore());
+    }
+  }
+  return mediaCacheInstance;
+}
+/** Plain fetch for media bytes (arrayBuffer). archive.org/download
+ *  sends Access-Control-Allow-Origin: *, so the WebView fetch is not
+ *  CORS-blocked here. */
+const mediaFetchFn: MediaFetchBytesFn = async (url) => {
+  const res = await fetch(url);
+  return { status: res.status, headers: res.headers, arrayBuffer: () => res.arrayBuffer() };
+};
+/** Blob URLs of the currently opened offline bundle (if any) — kept
+ *  alive while its document is the reader's, revoked on the next
+ *  navigation or bundle open so the bytes do not leak. */
+let openBundleBlobUrls: Map<string, string> | null = null;
 // The document currently shown in the reader — the editor edits a clone
 // of this, and the reader re-renders from the edited copy on close, so
 // View and Edit always show the same renderer output.
@@ -254,6 +292,12 @@ async function renderCurrent(): Promise<void> {
   const reader = $("reader");
   const tab = tabs.active();
   if (!tab) return;
+  // Navigating away from an opened offline bundle releases its blob
+  // URLs — the bytes were only held while the bundle was showing.
+  if (openBundleBlobUrls) {
+    revokeOfflineBlobUrls(openBundleBlobUrls);
+    openBundleBlobUrls = null;
+  }
   const parsed = parseAddress(tab.address);
   // The sub-page slug of the address being shown ("" = the site
   // root). Sub-pages are read-only in the editor for now — editing
@@ -265,6 +309,11 @@ async function renderCurrent(): Promise<void> {
     const page = sitePageForPath(DEMO_SITE, parsed.path);
     currentDoc = cloneDoc(page);
     currentSiteOwner = null;
+    // Hunt 6: viewing a site warms the media cache in the
+    // background, so a later "Save Site Offline" finds the media
+    // already there. Best-effort — a failed fetch changes nothing
+    // about the page being shown.
+    void prefetchSiteMedia(currentDoc, getMediaCache(), mediaFetchFn);
     reader.innerHTML = `<p class="an-note">Demo site bundled with the shell — the registry is live but no sites have been published yet, so this is a demo, not a live network site.</p>` + renderSiteWithSaveBridge(page);
     return;
   }
@@ -289,6 +338,8 @@ async function renderCurrent(): Promise<void> {
     const site = peerSite ?? (await resolver.loadSite(parsed.value));
     const page = sitePageForPath(site, parsed.path);
     currentDoc = cloneDoc(page);
+    // Hunt 6: warm the media cache for this site (see the demo path).
+    void prefetchSiteMedia(currentDoc, getMediaCache(), mediaFetchFn);
     // The registry entry knows the site repo's owner — collab join
     // addresses the owner's repo, so a non-owner collaborator joins
     // the right repo. Best-effort: the shard fetch is cached, and a
@@ -302,7 +353,7 @@ async function renderCurrent(): Promise<void> {
     reader.innerHTML = renderSiteWithSaveBridge(page);
   } catch (err) {
     currentSiteOwner = null;
-    reader.innerHTML = `<h1>Could not load ${parsed.value}</h1><p>${err instanceof Error ? err.message : String(err)}</p><p class="an-note">The central registry repos do not exist yet (licence decision pending). Until they do, only the demo site resolves.</p>`;
+    reader.innerHTML = `<h1>Could not load ${parsed.value}</h1><p>${friendlyErrorMessage(err, "that site")}</p><p class="an-note">The central registry repos do not exist yet (licence decision pending). Until they do, only the demo site resolves — check the address and try again, or open the demo site from the address bar.</p>`;
   }
 }
 
@@ -463,7 +514,7 @@ async function sendProtocolMail(
     // The host path needs identity; fall back to the plain GitHub
     // inbox delivery with the same sealed envelope.
     if (!(err instanceof Error) || !/identity/i.test(err.message)) {
-      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      return { ok: false, message: friendlyErrorMessage(err, "mail delivery") };
     }
   }
   try {
@@ -480,7 +531,7 @@ async function sendProtocolMail(
     }
     return { ok: true, message: `Sent to the GitHub inbox (${sent.length} recipient${sent.length === 1 ? "" : "s"}) — P2P was not available for this send.` };
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return { ok: false, message: friendlyErrorMessage(err, "mail delivery") };
   }
 }
 
@@ -756,7 +807,7 @@ async function refreshIaStatus(): Promise<void> {
       statusEl.textContent = `Internet Archive: linked as ${status.username} (key …${status.accessKeyLast4}), locked — enter your passphrase and Unlock to enable stealth upload.`;
     }
   } catch (err) {
-    statusEl.textContent = `Internet Archive status unavailable: ${err instanceof Error ? err.message : String(err)}`;
+    statusEl.textContent = `Internet Archive status unavailable: ${friendlyErrorMessage(err, "the Internet Archive")}`;
   }
 }
 
@@ -782,7 +833,7 @@ function wireSettings(): void {
         statusEl.textContent = "Internet Archive: not linked.";
       }
     } catch (err) {
-      statusEl.textContent = err instanceof Error ? err.message : String(err);
+      statusEl.textContent = friendlyErrorMessage(err, "the Internet Archive account");
     }
   };
   ($("ia-unlock-btn") as HTMLButtonElement).onclick = async () => {
@@ -793,7 +844,7 @@ function wireSettings(): void {
       await refreshIaStatus();
     } catch (err) {
       iaKeys = null;
-      statusEl.textContent = err instanceof Error ? err.message : String(err);
+      statusEl.textContent = friendlyErrorMessage(err, "the Internet Archive account");
     }
   };
   ($("ia-test-btn") as HTMLButtonElement).onclick = async () => {
@@ -1032,10 +1083,26 @@ async function init(): Promise<void> {
       if (panelId === "builder") scrollBelowTopbar($("editor") as HTMLElement);
     },
     showEditor: () => ($("edit-toggle-btn") as HTMLButtonElement).click(),
+    // Hunt 6: offline media — the cache the Offline panel packs from,
+    // the byte fetch it packs with, and what happens when a bundle is
+    // opened (show its document in the reader, media already swapped
+    // to blob: URLs; the previous bundle's URLs are revoked first).
+    mediaCache: getMediaCache(),
+    mediaFetchFn,
+    onOpenOfflineBundle: (doc, blobUrls) => {
+      if (openBundleBlobUrls) revokeOfflineBlobUrls(openBundleBlobUrls);
+      openBundleBlobUrls = blobUrls;
+      currentDoc = doc;
+      currentSiteOwner = null;
+      ($("reader") as HTMLElement).innerHTML = renderSiteWithSaveBridge(doc);
+      showPanelFn?.("browse");
+      scrollBelowTopbar($("reader") as HTMLElement);
+    },
   });
   // After a sign-in completes, rebuild the nav (Moderation appears
   // only for the Root Master) and re-render the active panel.
   panelsRefreshNav = panels.refreshNav;
+  showPanelFn = panels.showPanel;
   // Hunt 5: the top-of-screen dropdown menu (narrow screens only).
   // initTopMenu is idempotent; the index.html inline script that used
   // to call it is removed, so main.ts is the single owner.
@@ -1128,7 +1195,7 @@ async function init(): Promise<void> {
           uploadName = prepared.filename;
           thumbnail = { blob: prepared.thumbnail.blob, filename: prepared.thumbnail.filename };
         } catch (err) {
-          statusEl.textContent = `Image processing unavailable (${err instanceof Error ? err.message : String(err)}) — attaching the original file.`;
+          statusEl.textContent = `Image processing unavailable (${friendlyErrorMessage(err, "image processing")}) — attaching the original file.`;
         }
       }
       const media = attachMedia(
@@ -1155,7 +1222,7 @@ async function init(): Promise<void> {
         }, () => {});
       }
       if (media.status === "ia_not_linked") {
-        statusEl.textContent = "ia_not_linked — link an Internet Archive account in Settings to enable stealth upload. Your file is shown locally for now; nothing was uploaded.";
+        statusEl.textContent = "Internet Archive is not linked — link an account in Settings to enable stealth upload. Your file is shown locally for now; nothing was uploaded.";
       } else {
         statusEl.textContent = `Uploading “${uploadName}” to the Internet Archive in the background… (local preview kept until it succeeds)`;
         if (media.localPreviewUrl) {

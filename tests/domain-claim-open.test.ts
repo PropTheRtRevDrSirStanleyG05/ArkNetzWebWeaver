@@ -557,3 +557,22 @@ test("site-opened view-model says the claim is pending while the site is editabl
   const step4 = claimSteps()[3] as { title: string; description: string };
   assert.match(step4.description, /opens in the editor right away/);
 });
+
+test("hunt 6: a dropped connection while claiming says check-connection, never 'Failed to fetch'", async () => {
+  const fetchFn: GithubFetchFn = async () => {
+    throw new Error("Failed to fetch");
+  };
+  const result = await claimDomainAndOpenSite({
+    domainInput: DOMAIN,
+    token: TOKEN,
+    login: LOGIN,
+    acceptedTerms: true,
+    fetchFn,
+    onSiteOpened: () => {},
+  });
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "create_repo");
+  assert.doesNotMatch(result.reason, /Failed to fetch/);
+  assert.match(result.reason, /check your connection and try again/);
+});

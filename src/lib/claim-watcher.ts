@@ -18,6 +18,7 @@
 // it with a plain reason instead of spinning.
 
 import { GITHUB_API_BASE } from "./config.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import type { GithubFetchFn } from "./publish.js";
 import type { DomainClaim } from "./domains.js";
 
@@ -74,7 +75,7 @@ export async function fetchRegisterIssueState(
     return {
       ok: false,
       status: 0,
-      reason: `could not reach GitHub to check issue #${input.number}: ${err instanceof Error ? err.message : String(err)}`,
+      reason: `checking issue #${input.number} failed: ${friendlyErrorMessage(err, "GitHub")}`,
     };
   }
   if (res.status === 404) {

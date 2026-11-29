@@ -206,3 +206,20 @@ test("screen share: voice-only call has no video sender to share through", async
     return true;
   });
 });
+
+test("hunt 6: a capture failure says what to do, never the raw DOMException", async () => {
+  const { sessionA } = await connectedVideoCall();
+  const devices = new FakeMediaDevices();
+  devices.getDisplayMedia = async () => {
+    throw new Error("NotAllowedError: Permission denied by system");
+  };
+  const share = new ScreenShareSession(devices, DESKTOP_UA);
+  await assert.rejects(share.start(sessionA), (err: unknown) => {
+    assert.ok(err instanceof ScreenShareUnavailableError);
+    assert.equal(err.reason, "capture-failed");
+    assert.doesNotMatch(err.message, /NotAllowedError|Permission denied by system/);
+    assert.match(err.message, /Screen capture failed — check the screen-recording permission for this app, then try again\./);
+    return true;
+  });
+  sessionA.end();
+});

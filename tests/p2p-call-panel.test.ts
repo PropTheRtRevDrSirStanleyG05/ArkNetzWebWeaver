@@ -17,12 +17,17 @@ import type { P2PPeerInfo } from "../src/lib/p2p/host.js";
 import { mountP2PPanel, renderP2PPanelHtml } from "../src/lib/p2p/panel.js";
 import type { P2PPanelDeps } from "../src/lib/p2p/panel.js";
 import {
+  CALLS_GROUP_NO_MEDIA_COPY,
   CALLS_MIXER_TRUST_COPY,
   CALLS_NO_PEERS_COPY,
   CALLS_NO_WEBRTC_COPY,
   CALLS_NO_VOLUNTEER_COPY,
   CALLS_OFF_COPY,
   CALLS_ONE_AT_A_TIME_COPY,
+  CALLS_RECORDING_NO_MEDIA_COPY,
+  CALLS_RECORDING_NO_RECORDER_COPY,
+  CALLS_RECORDING_START_COPY,
+  CALLS_SWITCH_CAMERA_COPY,
   MediaCallController,
   mountCallsPanel,
   renderCallsPanelHtml,
@@ -1298,4 +1303,25 @@ test("call-panel: mount call-by-address keeps the draft across re-renders", asyn
   } finally {
     await endAll([a, b]);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Hunt 6 sweep B: call failure copy says what happened, why, and what
+// to do next — never a bare "failed" with no remedy.
+// ---------------------------------------------------------------------------
+
+test("hunt 6: call failure copy is what/why/next-step, never a bare failure", () => {
+  for (const copy of [
+    CALLS_SWITCH_CAMERA_COPY,
+    CALLS_RECORDING_NO_MEDIA_COPY,
+    CALLS_RECORDING_NO_RECORDER_COPY,
+    CALLS_RECORDING_START_COPY,
+    CALLS_GROUP_NO_MEDIA_COPY,
+  ]) {
+    assert.match(copy, /try again|Join a call first|The call itself still works/);
+    assert.doesNotMatch(copy, /^(Could not|Recording could not start|Recording is not available)\.?$/);
+  }
+  assert.doesNotMatch(CALLS_SWITCH_CAMERA_COPY, /Could not switch camera on this device\.$/);
+  assert.doesNotMatch(CALLS_RECORDING_NO_MEDIA_COPY, /Recording is not available on this device\.$/);
+  assert.match(CALLS_GROUP_NO_MEDIA_COPY, /microphone and camera permissions/);
 });

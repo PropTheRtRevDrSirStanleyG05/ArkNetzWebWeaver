@@ -85,3 +85,15 @@ test("per-user keys: testIaConnection with blank keys reports not-ok without any
   assert.match(result.reason, /link your own/i);
   assert.equal(calls, 0);
 });
+
+test("hunt 6: a dropped connection testing IA says check-connection, never the raw error", async () => {
+  const store = createMemoryIaAccountStore();
+  await linkIaAccount(store, GOOD);
+  const keys = await unlockIaAccount(store, GOOD.passphrase);
+  const result = await testIaConnection(keys, async () => {
+    throw new Error("Failed to fetch");
+  });
+  assert.equal(result.ok, false);
+  assert.doesNotMatch(result.reason, /Failed to fetch/);
+  assert.match(result.reason, /Could not reach the Internet Archive — check your connection and try again/);
+});

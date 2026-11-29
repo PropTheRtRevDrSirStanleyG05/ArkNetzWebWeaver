@@ -33,6 +33,7 @@ import { GITHUB_API_BASE, MASTER_GITHUB_USER, registryShardRepo } from "./config
 import { validateDocument } from "./blocks.js";
 import { parseSiteDocument, shardForDomain } from "./registry.js";
 import { siteRepoName, type GithubFetchFn } from "./publish.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import type { RegisterIssue } from "./domains.js";
 import type { RegistryEntry, SiteDocument } from "./types.js";
 
@@ -107,6 +108,18 @@ async function readErrorDetail(res: { text(): Promise<string> }): Promise<string
   }
 }
 
+/** Hunt 6: tail for the "Could not reach GitHub to …" throws below.
+ *  A bare network failure becomes the check-connection sentence; a
+ *  message that already says something passes through. The raw fetch
+ *  text ("Failed to fetch") never reaches the claim status line. */
+function githubFetchDetail(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (/failed to fetch|load failed|networkerror|network request failed|fetch failed|ECONN|ENOTFOUND|ETIMEDOUT|timed out|ERR_NETWORK|ERR_INTERNET_DISCONNECTED/i.test(msg)) {
+    return "check your connection and try again";
+  }
+  return friendlyErrorMessage(err, "GitHub");
+}
+
 export interface CreateSiteRepoInput {
   token: string;
   /** GitHub login of the signed-in user — the repo owner. */
@@ -149,7 +162,7 @@ export async function createSiteRepo(input: CreateSiteRepoInput): Promise<Create
     });
   } catch (err) {
     throw new Error(
-      `Could not reach GitHub to create the site repo ${repo}: ${err instanceof Error ? err.message : String(err)}`,
+      `Could not reach GitHub to create the site repo ${repo} — ${githubFetchDetail(err)}`,
     );
   }
   if (res.status === 201) {
@@ -170,7 +183,7 @@ export async function createSiteRepo(input: CreateSiteRepoInput): Promise<Create
       );
     } catch (err) {
       throw new Error(
-        `GitHub said the site repo ${repo} already exists, but the follow-up check could not reach GitHub: ${err instanceof Error ? err.message : String(err)}`,
+        `GitHub said the site repo ${repo} already exists, but the follow-up check could not reach GitHub — ${githubFetchDetail(err)}`,
       );
     }
     if (existing.status === 200) {
@@ -228,7 +241,7 @@ export async function openRegisterIssue(input: OpenRegisterIssueInput): Promise<
     });
   } catch (err) {
     throw new Error(
-      `Could not reach GitHub to file the claim for "${input.issue.domain}": ${err instanceof Error ? err.message : String(err)}`,
+      `Could not reach GitHub to file the claim for "${input.issue.domain}" — ${githubFetchDetail(err)}`,
     );
   }
   if (res.status !== 201) {
@@ -325,7 +338,7 @@ export async function seedSiteRepo(input: SeedSiteRepoInput): Promise<SeededSite
     getRes = await input.fetchFn(url, { method: "GET", headers });
   } catch (err) {
     throw new Error(
-      `Could not reach GitHub to check the site repo ${input.repo}: ${err instanceof Error ? err.message : String(err)}`,
+      `Could not reach GitHub to check the site repo ${input.repo} — ${githubFetchDetail(err)}`,
     );
   }
   if (getRes.status === 200) {
@@ -340,7 +353,7 @@ export async function seedSiteRepo(input: SeedSiteRepoInput): Promise<SeededSite
       existing = parseSiteDocument(JSON.parse(b64decode(body.content)));
     } catch (err) {
       throw new Error(
-        `The site repo ${input.repo} already has a ${SITE_JSON_PATH} but it could not be read (${err instanceof Error ? err.message : String(err)}) — refusing to overwrite it`,
+        `The site repo ${input.repo} already has a ${SITE_JSON_PATH} but it could not be read (${friendlyErrorMessage(err, "the existing site file")}) — refusing to overwrite it`,
       );
     }
     return { path: SITE_JSON_PATH, commitSha: null, doc: existing, alreadySeeded: true };
@@ -366,7 +379,7 @@ export async function seedSiteRepo(input: SeedSiteRepoInput): Promise<SeededSite
     });
   } catch (err) {
     throw new Error(
-      `Could not reach GitHub to seed the site repo ${input.repo}: ${err instanceof Error ? err.message : String(err)}`,
+      `Could not reach GitHub to seed the site repo ${input.repo} — ${githubFetchDetail(err)}`,
     );
   }
   if (putRes.status !== 200 && putRes.status !== 201) {

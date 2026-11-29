@@ -18,7 +18,7 @@ import { wireWaybackPanel } from "./network/wayback-ui.js";
 import { waybackFetch } from "./network/wayback.js";
 import { renderBackendsPanelHtml, mountBackendsPanel } from "./network/backends-panel.js";
 import type { BackendPrefix, MirrorAttempt, ProjectFlags } from "./network/backends.js";
-import { createMemoryTosStore, hasAccepted, recordAcceptance, tosAcceptanceStatusLine } from "./network/tos.js";
+import { createPersistentTosStore, hasAccepted, recordAcceptance, tosAcceptanceStatusLine } from "./network/tos.js";
 import type { TosStore } from "./network/tos.js";
 import { COPY as VIEWER_COPY, commentsPanelView } from "./viewer/viewer-ui.js";
 import {
@@ -32,8 +32,14 @@ import { renderP2PPanelHtml, mountP2PPanel } from "./p2p/panel.js";
 import type { P2PPanelDeps } from "./p2p/panel.js";
 import { CALLS_NO_WEBRTC_COPY, mountCallsPanel, renderCallsPanelHtml } from "./p2p/call-panel.js";
 import { defaultTelemetrySettings, emptyStats } from "./viewer/stats.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import type { SiteStats, TelemetrySettings } from "./viewer/stats.js";
-import { bundleSummary, packSiteOffline } from "./viewer/offline.js";
+import { bundleSummary, createOfflineBlobUrls, openBundle, packSiteOffline, rewriteOfflineDoc } from "./viewer/offline.js";
+import {
+  collectMediaForBundle,
+  type MediaCache,
+  type MediaFetchBytesFn,
+} from "./viewer/media-cache.js";
 import { buildNewlyUpdatedFeed, buildTrendingFeed } from "./viewer/search.js";
 import { newDraft, saveDraft, validateDraft, validateMailAddress } from "./mail/compose.js";
 import type { MailDraft } from "./mail/compose.js";
@@ -100,6 +106,18 @@ export interface PanelHostOptions {
    *  startGitHubSignIn). The panel only renders the button; the shell
    *  owns the flow. Absent in tests — the button then says so. */
   onSignInWithGitHub?: () => void;
+  /** Offline panel: the media-byte cache (hunt 6). Absent in tests —
+   *  the panel then packs with no media, exactly as before. */
+  mediaCache?: MediaCache;
+  /** Offline panel: fetch media bytes for the cache + the save flow.
+   *  Plain window.fetch with arrayBuffer; archive.org/download sends
+   *  Access-Control-Allow-Origin: *, so no Rust command is needed. */
+  mediaFetchFn?: MediaFetchBytesFn;
+  /** Offline panel: a bundle was opened — the shell shows its
+   *  document in the reader (media srcs already rewritten to blob:
+   *  URLs) and keeps the blob URLs alive until the next navigation.
+   *  Absent in tests — the panel then only reports the bundle. */
+  onOpenOfflineBundle?: (doc: SiteDocument, mediaUrls: Map<string, string>) => void;
   /** Domains panel: file a claim for a domain (the shell's
    *  claimDomainAndOpenSite call). Returns the plain-language outcome
    *  for the status line — including the exact refusal when the user
@@ -125,7 +143,7 @@ export interface PanelState {
 }
 
 export function createPanelState(): PanelState {
-  return { mailKeypair: null, mailAddress: "", vaultLabel: null, vault: null, vaultFiles: [], tosStore: createMemoryTosStore() };
+  return { mailKeypair: null, mailAddress: "", vaultLabel: null, vault: null, vaultFiles: [], tosStore: createPersistentTosStore() };
 }
 
 function esc(s: string): string {
@@ -249,7 +267,7 @@ export async function renderPanelHtml(
            <label>Vault passphrase <input id="an-drive-pass" type="password"></label>
            <label>Access token <input id="an-drive-token" type="password" autocomplete="off"></label>
            <button id="an-drive-open-btn" type="button">Open vault</button>
-           <div id="an-drive-status" role="status">${state.vaultLabel ? `Vault open: ${esc(state.vaultLabel)}` : "No vault open yet."}</div>`,
+           <div id="an-drive-status" role="status">${state.vaultLabel ? `Vault open: ${esc(state.vaultLabel)}` : "No vault open yet — enter a repo, passphrase and token above, then tap Open vault."}</div>`,
         ) +
         section(
           "Files",
@@ -275,8 +293,8 @@ export async function renderPanelHtml(
          <button id="an-search-btn" type="button">Search</button>
          <div id="an-search-results" role="status"></div>` +
         section("Index", `<p>${hits} metadata card${hits === 1 ? "" : "s"} indexed locally. The directory shards live in the central repos, which do not exist yet — search works over whatever the app has indexed so far.</p>`) +
-        section("Trending", trending.length ? `<ul>${trending.map((t) => `<li>${esc(t.card.domain)}</li>`).join("")}</ul>` : "<p>Nothing trending yet.</p>") +
-        section("Newly updated", fresh.length ? `<ul>${fresh.map((c) => `<li>${esc(c.domain)}</li>`).join("")}</ul>` : "<p>Nothing new yet.</p>")
+        section("Trending", trending.length ? `<ul>${trending.map((t) => `<li>${esc(t.card.domain)}</li>`).join("")}</ul>` : "<p>Nothing trending yet — trending lists sites with comments or reactions in the last 7 days; none have any yet.</p>") +
+        section("Newly updated", fresh.length ? `<ul>${fresh.map((c) => `<li>${esc(c.domain)}</li>`).join("")}</ul>` : "<p>Nothing new yet — new sites will appear here once the directory has entries.</p>")
       );
     }
     case "comments": {
@@ -302,18 +320,26 @@ export async function renderPanelHtml(
       return (
         h +
         note(STREAMING_COPY.myListHint) +
-        section("Continue watching", vm.continueWatching.length ? `<ul>${vm.continueWatching.map((c) => `<li>${esc(c.seriesTitle)} — ${esc(c.episodeTitle)} · ${esc(c.resumeLabel)} (${c.percent}%)</li>`).join("")}</ul>` : "<p>Nothing in progress — resume positions are stored locally in IndexedDB.</p>") +
-        section("My List", vm.myList.length ? `<ul>${vm.myList.map((m) => `<li>${esc(m.title)}</li>`).join("")}</ul>` : "<p>Your list is empty and private — it never leaves this device.</p>")
+        section("Continue watching", vm.continueWatching.length ? `<ul>${vm.continueWatching.map((c) => `<li>${esc(c.seriesTitle)}${c.episodeTitle && c.episodeTitle !== c.seriesTitle ? ` — ${esc(c.episodeTitle)}` : ""} · ${esc(c.resumeLabel)} (${c.percent}%)</li>`).join("")}</ul>` : `<p>${esc(STREAMING_COPY.noContinueWatching)}</p>`) +
+        section("My List", vm.myList.length ? `<ul>${vm.myList.map((m) => `<li>${esc(m.title)}</li>`).join("")}</ul>` : `<p>${esc(STREAMING_COPY.emptyMyList)}</p>`)
       );
     }
     case "offline": {
-      const vm = offlineViewModel(packSiteOffline(opts.getCurrentDoc(), []));
+      // Hunt 6: the preview summary counts media already in the
+      // cache (cache hits only — rendering must not fetch). The save
+      // button fetches what is missing, then packs it.
+      const cachedInputs = opts.mediaCache
+        ? (await collectMediaForBundle(opts.getCurrentDoc(), opts.mediaCache)).inputs
+        : [];
+      const vm = offlineViewModel(packSiteOffline(opts.getCurrentDoc(), cachedInputs));
       return (
         h +
         note(OFFLINE_COPY.saveHint) +
         `<button id="an-offline-save-btn" type="button">Save the current site offline (.arknetz)</button>
+         <button id="an-offline-open-btn" type="button">Open an offline bundle (.arknetz)</button>
+         <input id="an-offline-file" type="file" accept=".arknetz" hidden>
          <div id="an-offline-status" role="status">${esc(vm.summary)}</div>
-         <p class="an-note">The bundle is a single portable ZIP you can open with zero internet, or share over USB/Bluetooth/Discord.</p>`
+         <p class="an-note">The bundle is a single portable ZIP you can open with zero internet, or share over USB/Bluetooth/Discord. Media the site uses is included when it is already cached on this device (it is fetched when you view the site, or when you save it) — up to 10 MB per file, 50 MB cached in total.</p>`
       );
     }
     case "stats": {
@@ -337,6 +363,10 @@ export async function renderPanelHtml(
            <div id="an-domain-status" role="status">No claim in progress.</div>
            ${signedIn ? "" : `<p class="an-note" id="an-domain-signin-note">Sign in with GitHub first to claim a domain</p>`}
            <p class="an-note">Registration is completely open — no account-age minimum, no per-user limit. Availability is checked against the registry shard; claiming files a REGISTER issue, creates your site repo, and opens the site in the editor while the register bot files the domain (usually 5 to 10 seconds).</p>`,
+        ) +
+        section(
+          "Sub-delegations",
+          `<p class="an-note">Sub-delegation (letting ai.yourdomain point at someone else's site repo) is defined in the protocol — delegations.json.zst in the site repo — but there is no in-app screen for it yet. Until one lands, delegations are managed by editing that file in the site repo directly.</p>`,
         )
       );
     }
@@ -441,7 +471,7 @@ export async function wirePanel(
         opts.onMailKeypair?.(kp, addr);
         rerender();
       }).catch((e) => {
-        if (status) status.textContent = e instanceof Error ? e.message : String(e);
+        if (status) status.textContent = friendlyErrorMessage(e, "mail");
       });
     });
   }
@@ -472,7 +502,7 @@ export async function wirePanel(
           rerender();
         })
         .catch((e) => {
-          if (status) status.textContent = e instanceof Error ? e.message : String(e);
+          if (status) status.textContent = friendlyErrorMessage(e, "GitHub");
         });
     });
     $("an-mail-draft-btn")?.addEventListener("click", () => {
@@ -491,7 +521,7 @@ export async function wirePanel(
       void saveDraft(app.draftStore, draft).then(() => {
         if (status) status.textContent = "Draft saved locally.";
       }).catch((e) => {
-        if (status) status.textContent = e instanceof Error ? e.message : String(e);
+        if (status) status.textContent = friendlyErrorMessage(e, "local storage");
       });
     });
     // Send: seal + deliver through the shell (P2P first, GitHub
@@ -528,7 +558,7 @@ export async function wirePanel(
           if (status) status.textContent = result.message;
         })
         .catch((e) => {
-          if (status) status.textContent = e instanceof Error ? e.message : String(e);
+          if (status) status.textContent = friendlyErrorMessage(e, "mail delivery");
         });
     });
   }
@@ -540,7 +570,7 @@ export async function wirePanel(
       const token = ($("an-drive-token") as HTMLInputElement | null)?.value ?? "";
       const status = $("an-drive-status");
       if (!repo || !pass) {
-        if (status) status.textContent = "A repo and a vault passphrase are required.";
+        if (status) status.textContent = "A repo and a vault passphrase are required — fill in both above, then tap Open vault.";
         return;
       }
       // Per-user key rule (fix round 3): a vault opens only with its
@@ -564,10 +594,10 @@ export async function wirePanel(
           }
           rerender();
         }).catch((e) => {
-          if (status) status.textContent = e instanceof Error ? e.message : String(e);
+          if (status) status.textContent = friendlyErrorMessage(e, "the vault");
         });
       } catch (e) {
-        if (status) status.textContent = e instanceof Error ? e.message : String(e);
+        if (status) status.textContent = friendlyErrorMessage(e, "the vault");
       }
     });
   }
@@ -598,11 +628,11 @@ export async function wirePanel(
             renderProgress();
             rerender();
           }).catch((e) => {
-            if (progressEl) progressEl.textContent = e instanceof Error ? e.message : String(e);
+            if (progressEl) progressEl.textContent = friendlyErrorMessage(e, "the upload");
           });
         },
         onError: (e) => {
-          if (progressEl) progressEl.textContent = e.message;
+          if (progressEl) progressEl.textContent = friendlyErrorMessage(e, "the upload");
         },
       });
     }
@@ -616,7 +646,7 @@ export async function wirePanel(
       app.searchHistory.record(q);
       out.innerHTML = hits.length
         ? `<ul>${hits.map((hit) => `<li>${esc(hit.card.domain)} — ${esc(hit.card.title)}</li>`).join("")}</ul>`
-        : `<p>No results for “${esc(q)}” in the local index.</p>`;
+        : `<p>No results for “${esc(q)}” in the local index. Try a shorter word, or browse Trending and Newly Updated below.</p>`;
     };
     $("an-search-btn")?.addEventListener("click", run);
     ($("an-search-q") as HTMLInputElement | null)?.addEventListener("keydown", (e) => {
@@ -626,15 +656,52 @@ export async function wirePanel(
   if (panelId === "offline") {
     $("an-offline-save-btn")?.addEventListener("click", () => {
       const status = $("an-offline-status");
-      try {
+      const run = async () => {
         const doc = opts.getCurrentDoc();
-        const bundle = packSiteOffline(doc, []);
+        // Hunt 6: pack the media the cache holds (fetching what is
+        // missing first), instead of the old unconditional [] that
+        // always packed 0 media.
+        const { inputs, skipped } = opts.mediaCache
+          ? await collectMediaForBundle(doc, opts.mediaCache, opts.mediaFetchFn)
+          : { inputs: [] as never[], skipped: [] as Array<{ hotlink: string; reason: string }> };
+        const bundle = packSiteOffline(doc, inputs);
         const blob = new Blob([bundle.bytes as unknown as BlobPart], { type: "application/zip" });
         download(blob, `${doc.domain ?? "site"}.arknetz`);
-        if (status) status.textContent = bundleSummary(bundle);
-      } catch (e) {
-        if (status) status.textContent = e instanceof Error ? e.message : String(e);
-      }
+        if (status) {
+          status.textContent =
+            bundleSummary(bundle) +
+            (skipped.length
+              ? ` ${skipped.length} media file${skipped.length === 1 ? "" : "s"} left out: ${skipped.map((s) => s.reason).join(" ")}`
+              : "");
+        }
+      };
+      void run().catch((e) => {
+        if (status) status.textContent = friendlyErrorMessage(e, "the offline bundle");
+      });
+    });
+    $("an-offline-open-btn")?.addEventListener("click", () => {
+      ($("an-offline-file") as HTMLInputElement | null)?.click();
+    });
+    $("an-offline-file")?.addEventListener("change", () => {
+      const status = $("an-offline-status");
+      const input = $("an-offline-file") as HTMLInputElement | null;
+      const file = input?.files?.[0];
+      if (!file) return;
+      void file
+        .arrayBuffer()
+        .then((buf) => {
+          const opened = openBundle(new Uint8Array(buf));
+          const blobUrls = createOfflineBlobUrls(opened);
+          const doc = rewriteOfflineDoc(opened, blobUrls);
+          if (opts.onOpenOfflineBundle) {
+            opts.onOpenOfflineBundle(doc, blobUrls);
+          } else if (status) {
+            status.textContent = bundleSummary(opened) + " (No reader wired in this view — the bundle parsed cleanly.)";
+          }
+        })
+        .catch((e) => {
+          if (status) status.textContent = friendlyErrorMessage(e, "the offline bundle");
+        });
     });
   }
   if (panelId === "domains") {
@@ -658,7 +725,7 @@ export async function wirePanel(
           if (status) status.textContent = r.message;
         })
         .catch((e) => {
-          if (status) status.textContent = e instanceof Error ? e.message : String(e);
+          if (status) status.textContent = friendlyErrorMessage(e, "the registry");
         });
     });
     $("an-domain-check-btn")?.addEventListener("click", () => {
@@ -681,7 +748,7 @@ export async function wirePanel(
       }).catch((e) => {
         // The central repos do not exist yet, so a failed fetch means
         // "cannot check yet" — never "taken" and never "free".
-        if (status) status.textContent = `Could not check ${domain} — the registry repos do not exist yet (${e instanceof Error ? e.message : String(e)}).`;
+        if (status) status.textContent = `Could not check ${domain} — the registry repos do not exist yet, so availability cannot be checked. Try again once the registry is live.`;
       });
     });
   }
@@ -696,7 +763,7 @@ export async function wirePanel(
         if (status) status.textContent = tosAcceptanceStatusLine(a);
         rerender();
       }).catch((e) => {
-        if (status) status.textContent = e instanceof Error ? e.message : String(e);
+        if (status) status.textContent = friendlyErrorMessage(e, "the Terms record");
       });
     });
     $("an-keyring-unlock-btn")?.addEventListener("click", () => {
@@ -705,7 +772,7 @@ export async function wirePanel(
       void app.keyring.unlock(pass).then(() => {
         rerender();
       }).catch((e) => {
-        if (status) status.textContent = e instanceof Error ? e.message : String(e);
+        if (status) status.textContent = friendlyErrorMessage(e, "the keyring");
       });
     });
     $("an-keyring-lock-btn")?.addEventListener("click", () => {

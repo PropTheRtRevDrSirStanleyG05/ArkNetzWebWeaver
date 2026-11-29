@@ -53,6 +53,7 @@ import {
 } from "./media.js";
 import type { P2PSettings } from "./types.js";
 import { defaultP2PSettings } from "./types.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 import type { P2PConnection } from "./transport.js";
 import type { P2PPeerInfo } from "./host.js";
 import type { MailAddress } from "../mail/types.js";
@@ -102,6 +103,20 @@ export const CALLS_MIXER_TRUST_COPY =
   "The mixer can technically access the media it forwards — it terminates the encrypted media session on each leg. The group always sees who the mixer is, and the mixer role is opt-in and revocable.";
 export const CALLS_NO_VOLUNTEER_COPY =
   "No volunteer mixer — this group is in mesh mode past 5 people, so quality may suffer. Volunteer in Settings → P2P → Calls to let the group elect a mixer.";
+
+// Hunt 6: failure copy that says what happened, why, and what to do
+// next — never a bare "failed" with no remedy. Exported so tests can
+// assert the exact wording (old → new, hunt-5 pattern).
+export const CALLS_SWITCH_CAMERA_COPY =
+  "Could not switch camera on this device — check the camera permission for this app, then try again.";
+export const CALLS_RECORDING_NO_MEDIA_COPY =
+  "Recording is not available — there is no call media to record yet. Join a call first, then try recording again.";
+export const CALLS_RECORDING_NO_RECORDER_COPY =
+  "Recording is not available on this device — this browser has no MediaRecorder, so recording cannot run here. The call itself still works.";
+export const CALLS_RECORDING_START_COPY =
+  "Recording could not start — try again; if it keeps failing, leave and rejoin the call.";
+export const CALLS_GROUP_NO_MEDIA_COPY =
+  "Could not start the group call — no microphone or camera on this device. Check the microphone and camera permissions for this app, then try again.";
 export const CALLS_RECORDING_NOTE =
   "Recording is local only — it never leaves this device — and it needs everyone's consent. Silence is never consent: recording stays off until every participant has consented.";
 
@@ -559,7 +574,7 @@ export class MediaCallController {
     try {
       await session.accept();
     } catch (e) {
-      this.lastError = e instanceof Error ? e.message : "Could not answer the call.";
+      this.lastError = friendlyErrorMessage(e, "the call");
       if (this.activeSession === session) this.activeSession = null;
       this.emit();
       return false;
@@ -607,7 +622,7 @@ export class MediaCallController {
     const session = this.activeSession;
     if (!session) return false;
     const ok = await session.switchCamera();
-    if (!ok) this.lastError = "Could not switch camera on this device.";
+    if (!ok) this.lastError = CALLS_SWITCH_CAMERA_COPY;
     this.emit();
     return ok;
   }
@@ -623,7 +638,7 @@ export class MediaCallController {
     } catch (e) {
       // ScreenShareUnavailableError carries the plain-words detail
       // (Android stub included) — show it, never a raw reason code.
-      this.lastError = e instanceof Error ? e.message : "Screen sharing failed.";
+      this.lastError = friendlyErrorMessage(e, "screen sharing");
       this.emit();
       return false;
     }
@@ -708,20 +723,20 @@ export class MediaCallController {
     if (!session || !session.canRecord() || this.recording) return false;
     const stream = this.buildRecordingStream(session);
     if (!stream) {
-      this.lastError = "Recording is not available on this device.";
+      this.lastError = CALLS_RECORDING_NO_MEDIA_COPY;
       this.emit();
       return false;
     }
     const factory = this.recorderFactoryOverride ?? browserRecorderFactory();
     if (!factory) {
-      this.lastError = "Recording is not available on this device (no MediaRecorder).";
+      this.lastError = CALLS_RECORDING_NO_RECORDER_COPY;
       this.emit();
       return false;
     }
     this.recorder = new LocalCallRecorder(session, factory);
     if (!this.recorder.start(stream)) {
       this.recorder = null;
-      this.lastError = "Recording could not start.";
+      this.lastError = CALLS_RECORDING_START_COPY;
       this.emit();
       return false;
     }
@@ -822,8 +837,7 @@ export class MediaCallController {
         video: settings.media.video,
       });
     } catch {
-      this.lastError =
-        "Could not start the group call — no microphone or camera on this device.";
+      this.lastError = CALLS_GROUP_NO_MEDIA_COPY;
       this.emit();
       return null;
     }

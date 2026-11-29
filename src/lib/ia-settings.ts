@@ -204,7 +204,7 @@ export async function testIaConnection(
       headers: { Authorization: `LOW ${keys.accessKey}:${keys.secretKey}` },
     });
   } catch (err) {
-    return { ok: false, reason: `Could not reach the Internet Archive: ${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, reason: "Could not reach the Internet Archive — check your connection and try again. If you are online, archive.org itself may be down." };
   }
   if (res.status === 200 || res.status === 404) return { ok: true };
   if (res.status === 403) {

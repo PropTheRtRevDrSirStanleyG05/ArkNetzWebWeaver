@@ -16,6 +16,7 @@
 
 import type { RegistryEntry, SiteDocument } from "./types.js";
 import { decompressJson } from "./zstd.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import {
   buildStarterSiteDocument,
   createSiteRepo,
@@ -903,7 +904,7 @@ export async function claimDomainAndOpenSite(
       ok: false,
       reason:
         `The site repo ${repo.repo} was created under @${login}, but the claim could not be filed: ` +
-        `${err instanceof Error ? err.message : String(err)} ` +
+        `${friendlyErrorMessage(err, "GitHub")} ` +
         `Nothing is registered yet — retry the claim and the existing repo will be reused.`,
       stage: "register_issue",
     };
@@ -932,7 +933,7 @@ export async function claimDomainAndOpenSite(
       reason:
         `The site repo ${repo.repo} was created and the claim for "${domain}" was filed ` +
         `(${issue.issueUrl}), but the starter site could not be written: ` +
-        `${err instanceof Error ? err.message : String(err)} ` +
+        `${friendlyErrorMessage(err, "GitHub")} ` +
         `The claim is still pending with the register bot — retry the claim and the existing repo will be reused.`,
       stage: "seed_site",
     };
@@ -955,7 +956,7 @@ export async function claimDomainAndOpenSite(
     try {
       input.onSiteOpened(opened);
     } catch (err) {
-      hookError = err instanceof Error ? err.message : String(err);
+      hookError = friendlyErrorMessage(err, "the editor");
     }
   }
   return { ok: true, ...opened, ...(hookError ? { hookError } : {}) };

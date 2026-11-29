@@ -70,9 +70,11 @@ export interface MirrorStatusView {
 
 /** View model for mirror failover while a site loads. */
 export function mirrorStatusView(attempts: MirrorAttempt[]): MirrorStatusView {
+  // Hunt 6: a mirror failure is usually a bare fetch error ("Failed
+  // to fetch") — show that in plain words, not as a raw exception.
   const failed = attempts
     .filter((a) => a.error)
-    .map((a) => `${a.uri} (${a.error})`);
+    .map((a) => `${a.uri} (${/failed to fetch|load failed|networkerror/i.test(a.error ?? "") ? "could not be reached" : a.error})`);
   const ok = attempts.find((a) => !a.error && a.status === 200);
   return {
     tried: attempts.length,
