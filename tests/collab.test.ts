@@ -302,3 +302,47 @@ test("parseCollabStateFile rejects bad versions, missing versions, and blocks wi
     /no version for block/,
   );
 });
+
+// --- hunt 9 sweep: state-machine edges ------------------------------------
+
+test("hunt 9: same-author same-millisecond edits to one block converge (content tiebreak)", () => {
+  // Alice edits b2 at t=100 in two sessions; the two versions differ
+  // in text but compareVersions ties on (updatedAt, author). Both
+  // peers must converge on the same text, not each keep their own.
+  const aLocal = input([block("b2", "Edit one")], { b2: { updatedAt: 100, author: "alice" } });
+  const bLocal = input([block("b2", "Edit two")], { b2: { updatedAt: 100, author: "alice" } });
+  const aRemote = stateFile("alice", [block("b2", "Edit two")], { b2: { updatedAt: 100, author: "alice" } });
+  const bRemote = stateFile("alice", [block("b2", "Edit one")], { b2: { updatedAt: 100, author: "alice" } });
+  const aMerged = mergeSnapshot(aLocal, aRemote, 200);
+  const bMerged = mergeSnapshot(bLocal, bRemote, 200);
+  assert.equal(aMerged.blocks[0]?.text, bMerged.blocks[0]?.text, "both peers converge on the same text");
+  assert.equal(aMerged.blocks[0]?.text, "Edit two", "the lexicographically greater text wins the tie");
+});
+
+test("hunt 9: the same tie converges through block ops and agrees with snapshots", () => {
+  const base = input([block("b2", "Base")], { b2: { updatedAt: 0, author: "" } });
+  const op1: BlockOp = {
+    opId: "alice:1", author: "alice", kind: "upsert", blockId: "b2",
+    block: block("b2", "Edit one"), index: 0, updatedAt: 100, baseUpdatedAt: 0,
+  };
+  const op2: BlockOp = {
+    opId: "alice:2", author: "alice", kind: "upsert", blockId: "b2",
+    block: block("b2", "Edit two"), index: 0, updatedAt: 100, baseUpdatedAt: 0,
+  };
+  const fwd = applyBlockOps(base, [op1, op2], 200);
+  const rev = applyBlockOps(base, [op2, op1], 200);
+  assert.equal(fwd.blocks[0]?.text, rev.blocks[0]?.text, "op order does not change the outcome");
+  assert.equal(fwd.blocks[0]?.text, "Edit two", "ops agree with the snapshot tiebreak");
+});
+
+test("hunt 9: presence prune boundary — exactly 5 minutes still listed, 1 ms later pruned", () => {
+  let now = 2_000_000;
+  const reg = new PresenceRegistry(() => now);
+  reg.seen({ login: "bob", heartbeatAt: now, cursor: null });
+  now += PEER_PRUNE_AFTER_MS;
+  assert.deepEqual(reg.pruneStale(), [], "exactly at the 5-minute boundary the peer stays listed");
+  assert.equal(reg.size, 1);
+  now += 1;
+  assert.deepEqual(reg.pruneStale(), ["bob"]);
+  assert.equal(reg.size, 0);
+});

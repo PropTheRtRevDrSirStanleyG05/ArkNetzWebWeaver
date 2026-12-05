@@ -117,7 +117,12 @@ read the canonical `.zst` first** (decompressed via the §4 dictionary
 path) and consult the plain mirror only on `.zst` 404 — the plain
 mirror is a secondary artifact a direct Root Master write can omit,
 and a missing mirror must never read as "available" for a taken
-domain. A corrupt `.zst` throws and never falls back.
+domain. A corrupt `.zst` throws and never falls back. **Multi-root
+(hunt 9):** shard URLs are per-root — each root's manifest names its
+own shard repos and master account, so a peer root's shards live under
+the peer's account. A shard that downloads but fails to decompress, or
+an entry whose `shard` disagrees with SHA256(domain), is a corrupt
+shard and throws — it must NOT fall through to a peer root.
 
 ```json
 { "computers.edu": { "domain": "computers.edu", "backend": "gh:alice/arknetz-site-computers-edu", "mirrors": ["cb:alice/site-mirror"], "shard": "a", "owner": "alice", "updated": 1794787200 } }
@@ -601,6 +606,18 @@ Docs parity. Live GitHub round-trips have not run (mock-verified only).
   in order with a per-mirror timeout and automatic failover. Central
   data is mirrored to GitLab (`gl:`) and Codeberg (`cb:`) by a scheduled
   Action, and each repo is snapshotted to the Wayback Machine (§9).
+- **Multi-root peering (hunt 9, §10.4):** the client keeps an ordered
+  Root Registries list (first entry = primary, default the main root).
+  Resolution order per domain: primary → peers in list order → Wayback
+  (last resort, archived labelling). The first root with a valid entry
+  wins; primary always wins; first peer wins among peers. A peer
+  manifest without `rootId` is rejected; a peer manifest with a newer
+  `protocolVersion` than the client understands is skipped. Claims
+  still file against the primary root only.
+- **Root Master authority is per-root:** a fork's Root Master governs
+  only its own registry. A registrar/moderation patch from root A never
+  applies to a site resolved via root B. Cross-root moderation is out
+  of scope.
 - **Per-user repos (auto-created by the app):** 3 shared repos
   (`arknetz-inbox`, `arknetz-mail-archive` (private), `arknetz-vault`)
   + 1 repo per domain (`arknetz-site-<domain-slug>`), holding
@@ -854,7 +871,7 @@ Implemented in `src/lib/network/backends.ts`.
   site fails with the exact reason — it never silently falls back to
   whatever account happens to be active.
 
-### 10.4 Configurable root + multi-root peering (thread turn 40)
+### 10.4 Configurable root + multi-root peering (thread turn 40; built, hunt 9)
 
 - `DEFAULT_ROOT_REPO = "PropTheRtRevDrSirStanleyG05/arknetz-protocol-root"`
   by default, so forks see Stanley's sites. (The thread's
@@ -863,17 +880,57 @@ Implemented in `src/lib/network/backends.ts`.
 - Settings holds a **Root Registries** list: the primary default plus
   optional secondary community registries (e.g. `community/alt-root`),
   without fragmenting the main web. A fork points its primary at its
-  own registry and may keep the main one as a secondary.
+  own registry and may keep the main one as a secondary. The list is
+  stored on-device (IndexedDB `arknetz-roots`); the first entry is the
+  primary. Removing the last root is refused; removing the primary
+  promotes the next root and says so. A legacy single-root setting
+  migrates on first launch to a one-entry list with that repo as
+  primary; deleting the stored list restores the default single root.
+  Roots are added/removed only by the user in Settings, never by a
+  site, a link, or a fetched manifest.
 - The protocol-root manifest is tiny: current protocol version,
   `DEFAULT_ROOT_REPO`, master public identity, shard-repo list and shard
   keys, mirror locations, and the `directoryCategories` list (§3.6).
   It never grows. Clients fetch it first, then
   go straight to the shard they need; if it is down, they fall back to
-  a cached copy in IndexedDB.
-- **Peering boundary (open question from the thread, still open):** a
+  a cached copy in IndexedDB. A manifest may carry `rootId`, the
+  client-local id of the root it belongs to: old manifests omit it and
+  are accepted as the primary only; a peer manifest without `rootId` is
+  rejected, and one naming a different root is rejected, not silently
+  adopted.
+- **Resolver fallback order (per domain):** (1) primary root — its
+  manifest (or the cached / built-in default fallback), then the
+  domain's hash shard from the primary's shard repos, `.zst` first,
+  plain on 404; (2) peer roots, in list order, only when the primary
+  does NOT resolve the domain — the first peer with a valid entry wins,
+  later peers are not consulted; (3) Wayback Machine, the documented
+  last resort — the Time Machine CDX lookup on the primary root's shard
+  URLs, latest preserved snapshot, labelled as archived content with
+  its snapshot date, never presented as a live registration. A peer
+  whose manifest does not fetch cleanly is skipped (recorded), never
+  fatal. A peer manifest with a newer `protocolVersion` than the client
+  understands is skipped (recorded).
+- **Corrupt shards are loud failures.** A shard that downloads but
+  fails to decompress, or an entry whose `shard` disagrees with
+  SHA256(domain), throws — it must NOT fall through to a peer. A
+  corrupt primary is a loud failure, not a quiet peer answer.
+- **Conflict rules.** Primary wins, always. First peer wins among
+  peers; list order is user-controlled in Settings, so the user — not
+  the network — decides which community root they trust more. The
+  losing entry is never merged, mixed, or shown as an alternative site.
+  The reader attributes the answer ("Resolved via …") and shows a
+  notice naming both roots when a domain is claimed in two roots, plus
+  a diagnostics view of the attempt list.
+- **Peering boundary (open question from the thread, now settled):** a
   fork's users connect to Stanley's sites, but his Root Master authority
   does not extend into a fork's own registry. A fork's Root Master
-  governs only its own registry.
+  governs only its own registry. A registrar/moderation patch from root
+  A never applies to a site resolved via root B. Cross-root moderation
+  is out of scope for this build (a root that wants the main root's
+  moderation must mirror its moderation file explicitly, as data, not
+  as authority). Root auto-discovery is out of scope (no fetching a
+  root list from a root). Claims still file against the primary root
+  only.
 
 ### 10.5 Bring-your-own OAuth (thread turn 40)
 

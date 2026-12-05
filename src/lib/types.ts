@@ -144,6 +144,12 @@ export interface ProtocolManifest {
   registryShards: string[]; // repo names, e.g. arknetz-registry-00..0f
   contactsShards: string[];
   mirrors?: string[];
+  /** Multi-root peering (hunt 9): the client-local id of the root this
+   *  manifest belongs to, echoed back so a fetched manifest can be
+   *  checked against the root that was asked for. Old manifests omit
+   *  it — accepted as the primary only; a peer manifest without
+   *  `rootId` is rejected. */
+  rootId?: string;
   /** Directory categories published by the protocol root (fix round 3,
    *  item 4): each name is a per-category directory repo
    *  `arknetz-directory-<name>` holding `directory-<name>.json.zst`.

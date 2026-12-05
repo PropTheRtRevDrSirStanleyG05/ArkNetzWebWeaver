@@ -98,9 +98,74 @@ test("panels: offline offers a real save button; domains lists the claim steps",
   const domains = await renderPanelHtml(app, "domains", state, opts);
   assert.match(domains, /Pick a domain/);
   assert.match(domains, /no account-age minimum/);
-  // Hunt 6: the panel promises sub-delegation management in its
-  // description but has no screen for it — it must say so plainly.
-  assert.match(domains, /no in-app screen for it yet/);
+  // Hunt 7: the sub-delegation screen is built now — the hunt-6
+  // "no in-app screen for it yet" copy is gone, replaced by the
+  // real add form + registrar-scope note.
+  assert.doesNotMatch(domains, /no in-app screen for it yet/);
+  assert.match(domains, /Delegate subdomain/);
+  assert.match(domains, /sub_moderation/);
+  assert.match(domains, /No sub-delegations yet/);
+});
+
+// Hunt 7: the pooled multi-account view renders in the Drive panel
+// once vaults are open — totals + per-account groups — and says
+// plainly that nothing is pooled yet when no vault is open.
+test("panels: drive pooled view lists the signed-in accounts' vaults; empty before any vault opens", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const closed = await renderPanelHtml(app, "drive", createPanelState(), opts);
+  assert.match(closed, /Pooled drive/);
+  assert.match(closed, /No vaults pooled yet/);
+  const state = createPanelState();
+  const usage = (kind: "gh" | "gl", repo: string, accountId: string, usedBytes: number, quotaBytes: number, fileCount: number) => ({
+    backend: { kind, uri: `${kind}:${repo}`, repo, accountId },
+    fileCount,
+    folderCount: 0,
+    blobCount: 0,
+    usedBytes,
+    quotaBytes,
+    usedRatio: usedBytes / quotaBytes,
+  });
+  state.pooledVaults = [
+    {
+      manager: { usage: async () => usage("gh", "alice/gh-vault", "alice", 100, 5 * 1024 ** 3, 2) },
+      backend: { kind: "gh", uri: "gh:alice/gh-vault", repo: "alice/gh-vault", accountId: "alice" },
+      accountId: "alice",
+    },
+    {
+      manager: { usage: async () => usage("gl", "bob/gl-vault", "bob", 200, 10 * 1024 ** 3, 1) },
+      backend: { kind: "gl", uri: "gl:bob/gl-vault", repo: "bob/gl-vault", accountId: "bob" },
+      accountId: "bob",
+    },
+  ] as never;
+  const open = await renderPanelHtml(app, "drive", state, opts);
+  assert.match(open, /Pooled drive/);
+  assert.match(open, /2 vaults/);
+  assert.match(open, /3 files in total/);
+  assert.match(open, /alice/);
+  assert.match(open, /bob/);
+  assert.match(open, /alice\/gh-vault/);
+  assert.match(open, /bob\/gl-vault/);
+});
+
+// Hunt 7: the Domains panel's sub-delegation screen lists staged
+// delegations with a Revoke button each, and the add form is gated
+// on sign-in (owner only).
+test("panels: domains sub-delegation screen lists delegations; add is disabled for guests", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const state = createPanelState();
+  state.delegations = { "ai.computers.edu": "gh:sarah/ai-blog" };
+  state.delegationParent = "computers.edu";
+  const guest = await renderPanelHtml(app, "domains", state, opts);
+  assert.match(guest, /ai\.computers\.edu/);
+  assert.match(guest, /gh:sarah\/ai-blog/);
+  assert.match(guest, /Revoke/);
+  assert.match(guest, /sign in with GitHub first/);
+  const signedIn = await renderPanelHtml(app, "domains", state, {
+    ...opts,
+    getGithubLogin: () => "alice",
+  });
+  assert.match(signedIn, /you are signed in as alice/);
+  assert.doesNotMatch(signedIn, /sign in with GitHub first/);
 });
 
 // Hunt 6: the Offline panel's summary counts media already in the
@@ -163,6 +228,29 @@ test("panels: moderation hides the admin panel from guests; accounts show the ke
   const accounts = await renderPanelHtml(app, "accounts", state, opts);
   assert.match(accounts, /keyring is locked/);
   assert.match(accounts, /PropTheRtRevDrSirStanleyG05/);
+});
+
+// Hunt 8: the moderation renderer hardcoded a null login, so the Root
+// Master — who sees the nav button — always got the "only visible to
+// the Root Master" note. With the master logged in the panel shows the
+// admin intro and the honest empty state instead.
+test("panels: moderation shows the admin section to the Root Master", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const state = createPanelState();
+  const master = await renderPanelHtml(app, "moderation", state, {
+    ...opts,
+    getGithubLogin: () => MASTER_GITHUB_USER,
+  });
+  assert.match(master, /<h3>Root Master admin<\/h3>/);
+  assert.match(master, /You are signed in as the Root Master/);
+  assert.match(master, /No domains are registered yet/);
+  assert.doesNotMatch(master, /only visible to the Root Master/);
+  const nonMaster = await renderPanelHtml(app, "moderation", state, {
+    ...opts,
+    getGithubLogin: () => "alice",
+  });
+  assert.match(nonMaster, /only visible to the Root Master/);
+  assert.doesNotMatch(nonMaster, /<h3>Root Master admin<\/h3>/);
 });
 
 // Hunt 5: the Accept button used to record into a fresh memory store
@@ -380,4 +468,22 @@ test("hunt 6: drive empty state tells the user how to open a vault", async () =>
   const html = await renderPanelHtml(app, "drive", createPanelState(), opts);
   assert.doesNotMatch(html, /No vault open yet\.<\/div>/);
   assert.match(html, /No vault open yet — enter a repo, passphrase and token above, then tap Open vault\./);
+});
+
+// ---------------------------------------------------------------------------
+// Hunt 7 (coordinator): Settings jump button + Builder copy fix (Sweep H1/H2).
+// ---------------------------------------------------------------------------
+
+test("hunt 7: settings panel offers a button to the sidebar settings it names", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const html = await renderPanelHtml(app, "settings", createPanelState(), opts);
+  assert.match(html, /id="an-settings-goto-btn"/);
+  assert.match(html, /Show the sidebar settings/);
+});
+
+test("hunt 7: builder copy does not point at a button that is in the menu on a phone", async () => {
+  const app = createArkNetzApp({ fetchFn: throwingFetch });
+  const html = await renderPanelHtml(app, "builder", createPanelState(), opts);
+  assert.doesNotMatch(html, /Edit site button above/);
+  assert.match(html, /in the menu on a phone, in the toolbar on a desktop/);
 });

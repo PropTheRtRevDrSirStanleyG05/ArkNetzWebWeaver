@@ -60,9 +60,9 @@
     <ul id="bookmark-list"></ul>
     <h2>Attach media (stealth IA)</h2>
     <p class="an-note">Pick a file: it appears below instantly from a local preview while ArkNetzWebWeaver uploads it to the Internet Archive in the background. The post will store only the IA hotlink. If IA is not linked, the status says so — no credentials are invented.</p>
-    <input id="media-input" type="file" accept="image/*,video/*,audio/*">
+    <input id="media-input" type="file" accept="image/*,video/*,audio/*" aria-label="Choose a media file to attach">
     <div id="media-status" role="status"></div>
-    <h2>Settings — Internet Archive</h2>
+    <h2 id="ia-settings-heading">Settings — Internet Archive</h2>
     <p class="an-note">Link your Internet Archive account (keys from archive.org/account/s3.php) to enable stealth upload. Keys are encrypted on this device under your passphrase; the secret key is never displayed or logged. Status shows only your username and the last 4 of the access key.</p>
     <div class="an-ia-form">
       <label for="ia-username">IA username</label>
@@ -91,6 +91,7 @@
     <div class="an-editor-bar">
       <button id="edit-view-btn" type="button">← Back to view</button>
       <strong>Visual builder</strong>
+      <button id="editor-settings-toggle" type="button" aria-label="Editor settings" title="Editor settings" aria-expanded="false">⚙</button>
       <span id="editor-status" role="status">No changes yet.</span>
       <label>Role <select id="role-select" aria-label="Team role">
         <option value="owner">Owner</option>

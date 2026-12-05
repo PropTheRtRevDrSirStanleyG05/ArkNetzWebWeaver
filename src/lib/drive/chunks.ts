@@ -96,9 +96,19 @@ export async function reassembleChunks(
 }
 
 /** Which of these chunk hashes are NOT already in the manifest's dedup
- *  index — i.e. which chunks actually need uploading. */
+ *  index — i.e. which chunks actually need uploading. Duplicates
+ *  inside the list itself upload once too (hunt 9): a file with two
+ *  identical 10 MB blocks stores one blob, and the reported dedup
+ *  count in uploadFile is the list length minus this length. */
 export function chunksNeedingUpload(chunks: Chunk[], knownHashes: ReadonlySet<string>): Chunk[] {
-  return chunks.filter((c) => !knownHashes.has(c.hash));
+  const seen = new Set<string>(knownHashes);
+  const out: Chunk[] = [];
+  for (const chunk of chunks) {
+    if (seen.has(chunk.hash)) continue;
+    seen.add(chunk.hash);
+    out.push(chunk);
+  }
+  return out;
 }
 
 /** Serialise one encrypted chunk for storage: iv(12) | ciphertext. */

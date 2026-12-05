@@ -29,6 +29,7 @@ import {
   CALLS_RECORDING_START_COPY,
   CALLS_SWITCH_CAMERA_COPY,
   MediaCallController,
+  callFailureCopy,
   mountCallsPanel,
   renderCallsPanelHtml,
   type CallsHost,
@@ -865,6 +866,23 @@ test("call-panel: startCall refuses when media is off or a call is already live"
   }
 });
 
+// Hunt 8: a denied microphone/camera used to surface the raw
+// getUserMedia exception ("NotAllowedError: Permission denied…") in the
+// Calls panel status line — via the session's fail reason and via the
+// startCall catch. Both paths now show the plain sentence.
+test("call-panel: denied microphone/camera shows the friendly sentence, never the raw exception", async () => {
+  const { a, b } = makePair();
+  try {
+    a.host.devices.failUserMedia = new Error("NotAllowedError: Permission denied by system");
+    assert.equal(await a.controller.startCall("peer-b", "peer-b@example.arknetz", "voice"), false);
+    const err = a.controller.viewModel().lastError ?? "";
+    assert.match(err, /Could not access the microphone\/camera/);
+    assert.doesNotMatch(err, /NotAllowedError|Permission denied/);
+  } finally {
+    await endAll([a, b]);
+  }
+});
+
 test("call-panel: call by address connects first, then calls; offline peer is unreachable, not a missed call", async () => {
   const hub = new PairingHub();
   const dataFactory = new LoopbackConnectionFactory();
@@ -1324,4 +1342,49 @@ test("hunt 6: call failure copy is what/why/next-step, never a bare failure", ()
   assert.doesNotMatch(CALLS_SWITCH_CAMERA_COPY, /Could not switch camera on this device\.$/);
   assert.doesNotMatch(CALLS_RECORDING_NO_MEDIA_COPY, /Recording is not available on this device\.$/);
   assert.match(CALLS_GROUP_NO_MEDIA_COPY, /microphone and camera permissions/);
+});
+
+// --- hunt 9 sweep: declined / busy / no-answer copy -------------------------
+
+test("hunt 9: a declined call says so in plain words, never 'Call failed: declined.'", async () => {
+  const { a, b } = makePair();
+  try {
+    void a.controller.startCall("peer-b", "peer-b@example.arknetz", "voice");
+    await waitFor(() => b.controller.viewModel().incoming !== null);
+    b.controller.declineIncoming();
+    await waitFor(() => a.controller.viewModel().lastError !== null);
+    const err = a.controller.viewModel().lastError ?? "";
+    assert.match(err, /declined the call/);
+    assert.doesNotMatch(err, /Call failed: declined/);
+  } finally {
+    await endAll([a, b]);
+  }
+});
+
+test("hunt 9: calling a peer who is already on a call says they are busy, never 'Call failed: busy.'", async () => {
+  const [a, b, c] = makeMesh(["peer-a", "peer-b", "peer-c"]);
+  try {
+    // C calls B first; B answers — B is now on a call.
+    void c!.controller.startCall("peer-b", "peer-b@example.arknetz", "voice");
+    await waitFor(() => b!.controller.viewModel().incoming !== null);
+    await b!.controller.acceptIncoming();
+    await waitFor(() => c!.controller.viewModel().active?.state === "connected");
+    // A calls the busy B: B's manager declines busy, A is told plainly.
+    const ok = await a!.controller.startCall("peer-b", "peer-b@example.arknetz", "voice");
+    assert.equal(ok, false);
+    const err = a!.controller.viewModel().lastError ?? "";
+    assert.match(err, /already on a call/);
+    assert.doesNotMatch(err, /Call failed: busy/);
+  } finally {
+    await endAll([a!, b!, c!]);
+  }
+});
+
+test("hunt 9: the decline/no-answer copy map covers every reason the session can produce", () => {
+  assert.match(callFailureCopy("busy") ?? "", /already on a call/);
+  assert.match(callFailureCopy("declined") ?? "", /declined the call/);
+  assert.match(callFailureCopy("no-answer") ?? "", /didn't pick up|No answer/);
+  assert.match(callFailureCopy("no answer") ?? "", /didn't pick up|No answer/);
+  assert.equal(callFailureCopy("ice-failed"), null, "unknown reasons fall through to the friendly helper");
+  assert.equal(callFailureCopy("media-timeout"), null);
 });

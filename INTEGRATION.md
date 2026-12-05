@@ -3394,3 +3394,333 @@ Time Machine lookup; live domain claim; collab/mail/vault/two-device
 call with real peers; any real P2P connection (no RTCPeerConnection
 in this VM); APK install of a build containing these fixes (none
 built here — no `tauri build` was run).
+
+## Bug hunt 7 — regression sweep + wiring leftovers + mobile/a11y sweep, 2026-11-28/29
+
+Trigger: Stanley ordered the next hunt, mostly silent until Dec 4
+(usage out) — work as hard as possible until then, and he will have
+the parent PUSH everything when his usage is back, NOT before then.
+⚠️ NOTHING from this hunt was pushed to GitHub: all fixes are LOCAL
+commits only (branch main, never `git push`, never the connector
+push-files CLI). Push manifest:
+`qa-screenshots/hunt7/PUSH-MANIFEST.md` (local only). No release, no
+version bump, keystore untouched. The scaffold previously had no
+`.git` (earlier hunts pushed via the connector), so the coordinator
+ran `git init -b main` and committed the live-head tree as a local
+baseline (`fd84af2` = live `cbddeaef`, battery 861/0). Scope:
+regression sweep of hunt 6 + wiring leftovers + deeper mobile/a11y
+sweep, standing bounds (no new features beyond the Task-2b wiring,
+no rebrand/colour change, no AI builder, battery 0-fail). Three
+subagents (regression, wiring, sweep) + coordinator verification and
+local commits. Full working notes: `qa-screenshots/hunt7/HUNT7-NOTES.md`
+(local only). Baseline battery at hunt start: 861/861 (re-verified by
+the coordinator).
+
+### TASK 1 — Hunt-6 regression sweep (no regression survives; 2 defects fixed)
+
+1. **Media-cache skip reason leaked raw text (R1).**
+   `collectMediaForBundle`'s network-failure reason embedded
+   `err.message` verbatim ("…(Failed to fetch)…") and the reason is
+   joined into the Offline panel status line — a sweep-B rule
+   violation. Fix: reason now uses `friendlyErrorMessage(err,
+   "this media")` (`src/lib/viewer/media-cache.ts:213`).
+   Re-verified live: "Couldn't reach this media — check your
+   connection and try again."
+2. **Bundle filename doubled (R2).** The demo domain is
+   `welcome.arknetz` and both filename sites appended the extension
+   blindly, so a live Save downloaded `welcome.arknetz.arknetz`.
+   Fix: new `bundleFilename(domain)` (`src/lib/viewer/offline.ts:35`,
+   appends only when missing), used by `packSiteOffline` and the Save
+   download in `src/lib/panels.ts`. Re-verified live: downloads
+   `welcome.arknetz`.
+3. **Everything else holds** (all re-verified in headless Chrome):
+   media cache E2E (fetch → IDB → pack → open → blob render, image
+   really loads); LRU exact (6×10 MB → total exactly 50 MB, oldest
+   two evicted; 10 MB+1 refused); persistent ToS across reload; mail
+   DB v2 fresh profile + both migration directions (v1 inbox-only
+   and v1 drafts-only → v2, old rows intact); Watch fallback rows
+   after reload; sign-in offline message exactly once; friendly-error
+   table (zero raw `e.message` status assignments); short brand whole
+   at 360px; P2P single h2; Open button end-to-end. Hunt-5 holdovers
+   hold: Rust login commands (`cargo check` exit 0, lib tests 2/0/2
+   ignored), dropdown topbar (0 sub-44px targets), Wayback both
+   snapshots render, strict `parseTimestamp`.
+   Known deliberate exception, unchanged: the sign-in offline strip
+   ends "(The network said: Failed to fetch)" — hunt-5 copy pinned
+   by `tests/auth.test.ts:359`; the idempotency guard holds.
+
+### TASK 2 — Wiring leftovers + multi-root design
+
+1. **Draft-ID bug — FIXED.** Panel handlers called `newDraft()` on
+   every Save/Send click, so saving twice stored two identical rows.
+   Fix: new `draftWithFields()` (`src/lib/mail/compose.ts:236`)
+   reuses the composed draft's id; `PanelState.mailDraft`
+   (`src/lib/panels.ts:149`) carries it across clicks; a successful
+   send removes the row and clears it, a refused send keeps it.
+   Headless Chrome: Save twice → exactly 1 IndexedDB row, subject
+   updated. The send-resolves-draft branch is code-read only — no
+   test exercises it (needs Stanley's signed-in GitHub account).
+2. **One-tap poll retry — CHECKED, CORRECT, no change.**
+   `pollDeviceToken` (`src/lib/auth.ts:355-431`): pending retries,
+   `slow_down` +5s, expired/denied throw at once, deadline ends the
+   poll, network failure ends sign-in with a friendly error by
+   design. New test proves 1 attempt / 0 retry sleeps on a real-shape
+   `Failed to fetch`.
+3. **PooledDrive — WIRED.** `PanelState.pooledVaults`
+   (`src/lib/panels.ts:155`); vault-open binds the signed-in account
+   (deduped by repo); new "Pooled drive" section via the existing
+   `PooledDrive.view()` + `pooledDriveView()` — totals, per-account
+   groups, per-vault quotas, honest empty state. Headless Chrome:
+   empty state renders at 412px, 0 errors. Populated view with real
+   vaults is phone-only.
+4. **Sub-delegation — REAL SCREEN.** Replaces the "no in-app screen"
+   copy in the Domains panel: list/add/revoke via the existing
+   `addDelegation`/`removeDelegation`/`buildDelegationViewModel`;
+   owner-only via sign-in gating; registrar `sub_moderation` scope
+   shown; changes staged in-session with honest copy that publishing
+   `delegations.json.zst` needs a live GitHub round-trip (none run).
+   Headless Chrome: add shows the row + Revoke; Revoke restores the
+   empty list; 0 errors.
+5. **Multi-root peering — DESIGN ONLY, not built.** New
+   `docs/MULTI-ROOT-DESIGN.md`: root registry shape, fallback order
+   (primary → peers → Wayback), conflict rules (primary wins; Root
+   Master authority is per-root), migration path, next-job build
+   order. Resolver behaviour unchanged; 3 new single-root baseline
+   tests (`tests/registry.test.ts:169-215`).
+
+### TASK 2 — Sweep (mobile audit + accessibility + performance)
+
+1. **Hero h1 duplication (D1).** Every hero page rendered 2 h1s;
+   with the editor open, 5. Fix: hero title is now an h2 (reader,
+   preview, canvas), keeping its exact h1 look via `.an-hero h2` /
+   `.an-ed-hero-title`. Verified live: exactly 1 visible h1 on
+   Browse/Builder.
+2. **Reader nav links 26px tall (D2).** Fix: `READER_CSS`
+   `.an-nav a` now `min-height:44px`, inline-flex. Verified 44px at
+   360px.
+3. **Sidebar media file input had no label (D3).** Fix: aria-label
+   added in `src/index.html`.
+4. **Theme select clipped at 360px (D4).** Fix: Role/Theme take
+   full-width rows at ≤400px. Trade-off recorded: editor bar
+   619→690px tall at 360px (scroll-past; a cut-off value is worse).
+5. **Settings panel pointed at an unreachable sidebar (D5).**
+   Helper landed (`scrollToSidebarSettings()` in
+   `src/lib/scroll.ts` + `#ia-settings-heading` anchor); coordinator
+   wired the "Show the sidebar settings" button in the Settings panel
+   (`src/lib/panels.ts`, reuses the real Browse nav path) and fixed
+   the Builder copy ("use the ✎ Edit site button — in the menu on a
+   phone, in the toolbar on a desktop").
+6. **Verified holds:** full Tab walk at 360/1280 (every stop
+   `:focus-visible`, never lost); disabled contrast 6.87:1; zero
+   icon-only buttons without a name; exactly 1 h2 per panel host;
+   0 overflow/clipping/topbar collisions/console errors across 16
+   panels × 4 viewports. Calls tiles untestable without a peer
+   (phone-only).
+7. **Performance: no regression.** dist/ 4.92 → 4.99 MB; transferred
+   1.49 → 1.47 MB / 106 → 107 resources; FCP median ~304 → 48 ms
+   cold (shell paint); panel switch 17–30 → 4.2–11.7 ms; menu open
+   11.2 → 5.4 ms; typing frame-bound. Editor bar height (690px at
+   360px) left as a measured observation — shrinking it needs a
+   redesign, out of scope.
+
+### Coordinator — verification + LOCAL commits (nothing pushed)
+
+- Coordinator re-ran the final battery on the merged tree:
+  **877 pass, 0 fail** (861 baseline + 16: regression 2, wiring 7,
+  sweep 5, coordinator 2 for the Settings button + Builder copy).
+  `npx tsc --noEmit` exit 0. `cargo check --offline` exit 0 (one
+  pre-existing `let mut builder` warning, lib.rs:152);
+  `cargo test --offline --lib` 2 passed / 0 failed / 2 ignored.
+  `statsDeps` in `src/lib/panels.ts` verified intact after a
+  wiring-agent mis-insertion (caught and repaired by that agent).
+- Local commits on main (NOT pushed — see PUSH-MANIFEST.md):
+  `d549491` sweep, `ea5f2bc` regression, `e948a21` wiring (+
+  coordinator hooks), plus the INTEGRATION.md record (this commit).
+  `git status` clean at hunt end.
+- One environment note: a VM restart mid-run wiped `/tmp`; the
+  regression harness was rebuilt in the workspace (`qa-screenshots/
+  hunt7/regression/bench/`) and the suite fully re-run — all numbers
+  above are from the final re-run.
+
+### Still needs Stanley's phone
+
+Real IA bytes through the media cache; opening a phone-saved bundle;
+sign-in end to end (real `__TAURI__.core.invoke` hop); dropdown menu
+on the Pixel; Continue Watching / My List on a real reload; live Time
+Machine lookup; live domain claim; collab/mail/vault/two-device call
+with real peers; any real P2P connection; populated PooledDrive view
+with real vaults; a real signed-in mail send (send-resolves-draft
+branch); publishing staged sub-delegations to a real site repo; Calls
+tiles with a real peer; the 690px editor bar and hero-as-h2 on a real
+360px phone. APK install of a build containing these fixes — none
+built here (no `tauri build` was run; the release is held until he
+says go, and the push itself waits for Dec 4).
+
+## Bug hunt 8 — regression sweep + full panel pass + editor-bar fix, 2026-11-29
+
+- Regression sweep: **no hunt-7 regression survives, zero defects
+  in hunt-7 code** (stable draftId, PooledDrive, sub-delegation,
+  hero h2, nav 44px, Theme whole at 360px, Settings jump, single
+  `.arknetz` filename, friendly media-cache skip reason; hunt-6
+  holdovers all hold). One flaky `<details>` observation was an
+  artefact of a reverted perf-agent approach, not the shipped code.
+- Panel pass (all 17 panels × 4 viewports): Phase A fully clean
+  (0 overflow/clipping/sub-44px/unlabeled/unnamed/heading/console
+  errors; disabled contrast min 6.87:1; 0 stops lacking
+  `:focus-visible`). **10 defects fixed, all with tests:** Moderation
+  dead for the master (hardcoded null view model — now real login);
+  Calls failure showed raw exception (now `media-unavailable` →
+  friendly copy); Wayback non-network fallthrough (now friendly);
+  Stats IA reason (now friendly at source); mirror-failover
+  else-branch (now friendly); drive drop-upload raw error (now
+  friendly); collab relay raw error (now friendly at both sites);
+  claim-watcher raw JSON body (now parsed `message` ≤200 chars);
+  sign-in outcome never reached the Accounts panel (new
+  `mirrorPanelSignInStatus` in main.ts — verified live after
+  rebuild); bundle summary misleading ("0 media files, 0 saved
+  offline" → "site saved offline, 3.2 KB total." — verified live).
+- Editor bar: hunt-7's 690px at 360px (81.8% of viewport) is now
+  **531px collapsed (−159)** behind a ⚙ toggle at ≤400px
+  (`#editor-settings-toggle`, `wireEditorSettings()` in
+  `editor-ui.ts`); Role/Theme open as full-width rows on one tap
+  (Theme 258px untruncated), Publish stays 68×44 one tap, 412px and
+  desktop exactly the hunt-7 layouts. A `<details>` version was
+  tried and reverted (Chrome's internal content-visibility hides
+  closed children and no author rule overrides it).
+- Performance: no regression vs hunt 7 (dist/ 4.99 → 5.02 MB;
+  transferred 1.47 MB / 107; FCP cold ~48 ms; panel switch 4.6–19.4
+  ms; menu open 0.2–2.0 ms; typing 29–34 ms/key).
+- Push manifest (`qa-screenshots/hunt8/PUSH-MANIFEST.md`, hunts
+  7+8) verified without pushing: `git log fd84af2..HEAD` = exactly
+  the 4 hunt-7 commits; live GitHub head still `cbddeaef`
+  (read-only check 2026-11-29 03:14 UTC); no remote configured.
+- Coordinator re-ran the final battery on the merged tree:
+  **886 pass, 0 fail** (877 baseline + 9: panel pass 7, perf 2).
+  `npx tsc --noEmit` exit 0. `cargo check --offline` exit 0 (one
+  pre-existing `let mut builder` warning, lib.rs:152);
+  `cargo test --offline --lib` 2 passed / 0 failed / 2 ignored.
+- Local commits on main (NOT pushed — see PUSH-MANIFEST.md):
+  panel-pass fixes, editor-bar fix, plus the INTEGRATION.md record
+  (this commit). `git status` clean at hunt end.
+- No environment repair needed this hunt.
+
+### Still needs Stanley's phone
+
+Real IA bytes through the media cache; opening a phone-saved bundle;
+sign-in end to end (real `__TAURI__.core.invoke` hop); dropdown menu
+on the Pixel; Continue Watching / My List on a real reload; live Time
+Machine lookup; live domain claim; collab/mail/vault/two-device call
+with real peers; any real P2P connection; populated PooledDrive view
+with real vaults; a real signed-in mail send (send-resolves-draft
+branch); publishing staged sub-delegations to a real site repo; Calls
+tiles with a real peer; the 531px editor bar and ⚙ toggle on a real
+360px phone. APK install of a build containing these fixes — none
+built here (no `tauri build` was run; the release is held until he
+says go, and the push itself waits for Dec 4).
+
+## Bug hunt 9 — regression sweep + multi-root peering build + state-machine sweep, 2026-12-05
+
+- Regression sweep: **no hunt-8 regression survives, zero defects
+  in hunt-8 code** (Moderation real login, all 7 friendly-error
+  fixes, sign-in mirror to the Accounts panel verified live at
+  412px, honest bundle summary, 531px editor bar, hunt-7
+  holdovers all hold; repo-wide grep for raw-error-to-UI
+  assignments: zero matches). One observation, not a defect:
+  `src/lib/network/backends.ts:819` — `readWithMirrors` throws an
+  error embedding the raw `lastError.message`; it has no production
+  callers in `src/` (tests only), so the raw text cannot reach any
+  UI in the current tree. Left untouched; a future caller that
+  renders that thrown message must route it through
+  `friendlyErrorMessage` first.
+- **Multi-root peering — BUILT** (the biggest remaining spec'd
+  feature; design doc validated against THREAD-SPEC.md first: no
+  conflicts — the spec's `stanbeyond/protocol-root` is the thread's
+  placeholder name, the real default is
+  `PropTheRtRevDrSirStanleyG05/arknetz-protocol-root`). Root-list
+  storage + migration + Settings UI (`src/lib/roots.ts`,
+  `src/lib/network/roots-ui.ts`; last-root removal refused,
+  primary removal promotes the next root and says so);
+  `RegistryResolver` multi-root (`resolve()` fast path primary →
+  peers, `resolveDetailed()`/`loadSiteDetailed()` with attempt
+  recording; peer gates: manifest failure → skipped, missing/
+  mismatched `rootId` → rejected, newer `protocolVersion` →
+  skipped; corrupt shard throws `CorruptShardError` and never falls
+  through to a peer); conflict rules (primary wins always, first
+  peer wins among peers, losers recorded, never merged) + "Resolved
+  via …" attribution and a `<details>` diagnostics view in the
+  reader; Wayback tail as the last resort (CDX lookup, latest
+  snapshot labelled "Archived copy … This is not a live
+  registration"). PROTOCOL.md §3.1/§5/§10.4 rewritten to built
+  behaviour; `docs/MULTI-ROOT-DESIGN.md` marked BUILT. 47 new tests
+  in `tests/multiroot.test.ts`; the 3 single-root baseline tests
+  pass unchanged. Accounts panel "Root Registries" section verified
+  live by the coordinator (default root marked primary, Move up /
+  Down, "+ Add a community registry", no overflow at 1280px).
+  Remains for a later round: site-doc-level Wayback failover in
+  `loadSite` (`fetchWithWaybackFailover` exists but is unwired);
+  live peer-root resolution against a real community registry;
+  live Wayback tail against web.archive.org.
+- State-machine sweep: **13 defects fixed, each with a test (20 new
+  tests, all fail-before / pass-after):** collab same-author
+  same-millisecond tie now breaks on lexicographically greater
+  block JSON (`merge.ts`); busy-decline missed `idle` sessions
+  (now in the busy set); declined/busy/no-answer showed raw
+  `Call failed: …` (new exported `callFailureCopy()`); a
+  `mixer-elect` arriving before the mixer's `group-join` was
+  dropped (new `pendingMixerPeerId`); drive `chunksNeedingUpload`
+  didn't dedup within one file; 7 error-copy corners (publish
+  network/HTTP/compression, autosave IDB/DOM, HTML import, and the
+  shared helper itself missed `*Error:`-named exceptions and
+  "Converting circular structure"); `#media-input` was 21px tall
+  (now `min-height:44px`). Verified holding: recording consent
+  (both parties, silence never consent, withdrawal stops it),
+  mixer re-election on leave, presence prune boundary (exactly 5
+  min stays, +1 ms pruned), chunk boundaries / cross-upload dedup /
+  corrupt-chunk refusal, empty-backup round-trip. Finding (not
+  fixed — feature wiring): `expandRecipients` and
+  `deliverLargeList` have no callers in `src/` — mailing lists
+  aren't wired into compose/send, only usable via the tested
+  library functions; wiring them into compose is a later job.
+  Coordinator follow-through: panel-nav Mail/P2P buttons were
+  42/43px wide at 1280px — `.an-panel-nav button{min-width:44px}`
+  in `styles.css`, verified live (all 16 nav buttons 44px, min
+  width 44 — PASS).
+- Performance: no regression attributable to this hunt (dist/
+  5.02 → ~5.20 MB; transferred ~1,481 KiB/107 → 1,529–1,535 KiB/109
+  res; FCP 32–100 ms; panel switch 4.3–12.6 ms; typing 28–33
+  ms/key; editor bar still exactly 531px at 360px; menu-open
+  11–14 ms in loaded runs vs 3.2 ms quiet was load noise on this
+  1.5-CPU VM, same as hunt 8's noisy runs).
+- Push manifest (`qa-screenshots/hunt9/PUSH-MANIFEST.md`, hunts
+  7+8+9) verified without pushing: `git log fd84af2..HEAD` = the
+  hunt-7, hunt-8 and hunt-9 commits; live GitHub head still
+  `cbddeaef` (read-only check); no remote configured.
+- Coordinator re-ran the final battery on the merged tree:
+  **953 pass, 0 fail** (886 baseline + 67: multi-root 47, sweep
+  20). `npx tsc --noEmit` exit 0. `cargo check --offline` exit 0
+  (one pre-existing `let mut builder` warning, lib.rs:152);
+  `cargo test --offline --lib` 2 passed / 0 failed / 2 ignored.
+- Environment repair during the hunt (VM reset wiped the Tauri
+  -dev packages and restored the Hatch-patched libzstd1, now
+  `+hatch2`): libzstd1 downgraded to stock
+  `1.5.5+dfsg2-2build1.1` first, -dev packages reinstalled, patched
+  `.so` restored from `build/sysdeps-backup/` (md5 `6539c4a4…`
+  verified identical) + `ldconfig`.
+- Local commits on main (NOT pushed — see PUSH-MANIFEST.md):
+  multi-root build, sweep fixes, plus the INTEGRATION.md record
+  (this commit). `git status` clean at hunt end.
+
+### Still needs Stanley's phone
+
+Real IA bytes through the media cache; opening a phone-saved bundle;
+sign-in end to end (real `__TAURI__.core.invoke` hop); dropdown menu
+on the Pixel; Continue Watching / My List on a real reload; live Time
+Machine lookup; live domain claim; collab/mail/vault/two-device call
+with real peers; any real P2P connection; populated PooledDrive view
+with real vaults; a real signed-in mail send (send-resolves-draft
+branch); publishing staged sub-delegations to a real site repo; Calls
+tiles with a real peer; the 531px editor bar and ⚙ toggle on a real
+360px phone; the new Root Registries section and "Resolved via …"
+attribution in the running app. APK install of a build containing
+these fixes — none built here (no `tauri build` was run; the release
+is held until he says go, and the push itself waits for his go).

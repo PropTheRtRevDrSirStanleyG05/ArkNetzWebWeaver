@@ -314,7 +314,11 @@ export class CallSession {
     try {
       this.localStream = await this.acquireLocalMedia();
     } catch (err) {
-      this.fail(err instanceof Error ? err.message : "media-unavailable");
+      // Hunt 8: the fail reason reaches the Calls panel status line,
+      // so it must be a reason code, never the raw DOMException text
+      // ("NotAllowedError: Permission denied…"). The human sentence
+      // lives in the CallConnectError thrown just below.
+      this.fail("media-unavailable");
       await done.catch(() => undefined);
       throw new CallConnectError(
         "media-unavailable",
@@ -421,7 +425,11 @@ export class CallSession {
       this.localStream = await this.acquireLocalMedia();
     } catch (err) {
       this.send({ t: "call-decline", callId: this.callId, reason: "media-unavailable" });
-      this.fail(err instanceof Error ? err.message : "media-unavailable");
+      // Hunt 8: the fail reason reaches the Calls panel status line,
+      // so it must be a reason code, never the raw DOMException text
+      // ("NotAllowedError: Permission denied…"). The human sentence
+      // lives in the CallConnectError thrown just below.
+      this.fail("media-unavailable");
       throw new CallConnectError("media-unavailable", "Could not access the microphone/camera on this device.");
     }
     this.createMediaConnection();
@@ -920,7 +928,11 @@ export class CallManager {
           existing.state === "ringing" ||
           existing.state === "connecting" ||
           existing.state === "connected" ||
-          existing.state === "inviting"
+          existing.state === "inviting" ||
+          // Hunt 9: a session created to dial but not yet started
+          // ("idle") is still a call in progress — an invite must
+          // not ring over it.
+          existing.state === "idle"
         ) {
           // Busy: this device handles one call at a time in v1,
           // whoever the second caller is. Decline politely
@@ -981,7 +993,8 @@ export class CallManager {
         session.state === "ringing" ||
         session.state === "connecting" ||
         session.state === "connected" ||
-        session.state === "inviting"
+        session.state === "inviting" ||
+        session.state === "idle"
       ) {
         session.end(reason);
       }

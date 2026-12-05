@@ -21,6 +21,7 @@ import {
   snapshotDisplayDate,
   type WaybackSnapshot,
 } from "./wayback.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 
 export interface BackendTargetView {
   prefix: BackendPrefix;
@@ -72,9 +73,12 @@ export interface MirrorStatusView {
 export function mirrorStatusView(attempts: MirrorAttempt[]): MirrorStatusView {
   // Hunt 6: a mirror failure is usually a bare fetch error ("Failed
   // to fetch") — show that in plain words, not as a raw exception.
+  // Hunt 8: the else branch still passed ANY other error text through
+  // verbatim (a TypeError, a bare code, a DNS string) — route it
+  // through the shared helper; plain copy passes through unchanged.
   const failed = attempts
     .filter((a) => a.error)
-    .map((a) => `${a.uri} (${/failed to fetch|load failed|networkerror/i.test(a.error ?? "") ? "could not be reached" : a.error})`);
+    .map((a) => `${a.uri} (${/failed to fetch|load failed|networkerror/i.test(a.error ?? "") ? "could not be reached" : friendlyErrorMessage(a.error ?? "", "that mirror")})`);
   const ok = attempts.find((a) => !a.error && a.status === 200);
   return {
     tried: attempts.length,

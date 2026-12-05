@@ -14,6 +14,7 @@
 // never hits real GitHub in tests, and this task creates no real repos.
 
 import { GITHUB_API_BASE } from "./config.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import { gateAppEmbed, gatePublish } from "./roles.js";
 import { validateDocument } from "./blocks.js";
 import { compressJson } from "./zstd.js";
@@ -70,6 +71,22 @@ function contentsUrl(owner: string, repo: string): string {
   return `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${PUBLISH_FILENAME}`;
 }
 
+/** Hunt 9 (same rule as hunt 8's claim-watcher fix): a GitHub error
+ *  body is JSON with a `message` sentence — only that sentence (≤200
+ *  chars) survives into a user-facing reason. Anything unparseable
+ *  is dropped, never pasted raw. */
+function githubBodyMessage(text: string): string {
+  try {
+    const parsed = JSON.parse(text) as { message?: unknown };
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return parsed.message.trim().slice(0, 200);
+    }
+  } catch {
+    // Not JSON — drop it.
+  }
+  return "";
+}
+
 export async function publishSite(input: PublishInput): Promise<PublishResult> {
   const { doc, role } = input;
   const publishGate = gatePublish(role);
@@ -98,13 +115,19 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
     };
   }
 
-  const json = JSON.stringify(doc, null, 2);
-  const bytes = new TextEncoder().encode(json).length;
+  // Hunt 9: serialisation sits inside the try too — an
+  // unserialisable document used to throw out of publishSite (the
+  // editor status caller does not catch), instead of returning a
+  // friendly failure like every other publish error.
+  let json: string;
+  let bytes: number;
   let compressed: Uint8Array;
   try {
+    json = JSON.stringify(doc, null, 2);
+    bytes = new TextEncoder().encode(json).length;
     compressed = await compressJson(doc);
   } catch (err) {
-    return { ok: false, reason: `Publish failed — Zstd compression failed: ${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, reason: `Publish failed — Zstd compression failed: ${friendlyErrorMessage(err, "compression")}` };
   }
 
   const url = contentsUrl(input.owner, input.repo);
@@ -121,7 +144,9 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
   try {
     getRes = await input.fetchFn(url, { method: "GET", headers });
   } catch (err) {
-    return { ok: false, reason: `Publish failed — could not reach GitHub: ${err instanceof Error ? err.message : String(err)}` };
+    // Hunt 9: the reason reaches the editor status line — a bare
+    // "Failed to fetch" becomes couldn't-reach, never raw text.
+    return { ok: false, reason: `Publish failed — ${friendlyErrorMessage(err, "GitHub")}` };
   }
   if (getRes.status === 200) {
     const body = (await getRes.json()) as Record<string, unknown>;
@@ -131,7 +156,8 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
     existingSha = body.sha;
   } else if (getRes.status !== 404) {
     const text = await getRes.text().catch(() => "");
-    return { ok: false, reason: `Publish failed — GitHub returned HTTP ${getRes.status} checking ${PUBLISH_FILENAME}: ${text.slice(0, 200)}` };
+    const detailMsg = githubBodyMessage(text);
+    return { ok: false, reason: `Publish failed — GitHub returned HTTP ${getRes.status} checking ${PUBLISH_FILENAME}${detailMsg ? `: ${detailMsg}` : ""}` };
   }
 
   const putBody: Record<string, unknown> = {
@@ -145,7 +171,7 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
   try {
     putRes = await input.fetchFn(url, { method: "PUT", headers, body: JSON.stringify(putBody) });
   } catch (err) {
-    return { ok: false, reason: `Publish failed — could not reach GitHub: ${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, reason: `Publish failed — ${friendlyErrorMessage(err, "GitHub")}` };
   }
   if (putRes.status !== 200 && putRes.status !== 201) {
     if (putRes.status === 404) {
@@ -157,7 +183,8 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
       };
     }
     const text = await putRes.text().catch(() => "");
-    return { ok: false, reason: `Publish failed — GitHub returned HTTP ${putRes.status} writing ${PUBLISH_FILENAME}: ${text.slice(0, 200)}` };
+    const detailMsg = githubBodyMessage(text);
+    return { ok: false, reason: `Publish failed — GitHub returned HTTP ${putRes.status} writing ${PUBLISH_FILENAME}${detailMsg ? `: ${detailMsg}` : ""}` };
   }
   const putJson = (await putRes.json()) as { commit?: { sha?: string } };
   const commitSha = putJson.commit?.sha;

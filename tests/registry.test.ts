@@ -16,7 +16,7 @@ import {
   shardForDomain,
   siteRawUrl,
 } from "../src/lib/registry.js";
-import { MASTER_GITHUB_USER } from "../src/lib/config.js";
+import { DEFAULT_ROOT_REPO, MASTER_GITHUB_USER, RAW_GITHUB_BASE, protocolRootRawUrl } from "../src/lib/config.js";
 import { compressJson } from "../src/lib/zstd.js";
 
 function mockFetch(map: Record<string, { status: number; body: string; etag?: string }>) {
@@ -164,6 +164,59 @@ test("manifest() falls back to the default when protocol-root is unreachable", a
   const { manifest, fromManifest } = await new RegistryResolver(fetcher).manifest();
   assert.equal(fromManifest, false);
   assert.equal(manifest.masterGithubUser, "PropTheRtRevDrSirStanleyG05");
+});
+
+// --- single-root baselines (hunt 7, multi-root design) ----------------
+// These pin the CURRENT behaviour — one configurable root, no peers —
+// so the future multi-root resolver tests extend them instead of
+// silently redefining what "resolve" means. Resolver behaviour is
+// NOT changed by this hunt (design only, docs/MULTI-ROOT-DESIGN.md).
+
+test("single-root baseline: every shard URL is under the one DEFAULT_ROOT_REPO", async () => {
+  for (const domain of ["computers.edu", "alex.zine", "a.b.c"]) {
+    const url = await registryShardUrl(domain);
+    assert.ok(
+      url.startsWith(`${RAW_GITHUB_BASE}/${MASTER_GITHUB_USER}/arknetz-registry-`),
+      `${domain}: ${url}`,
+    );
+  }
+  assert.equal(
+    protocolRootRawUrl(),
+    `${RAW_GITHUB_BASE}/${DEFAULT_ROOT_REPO}/main/manifest.json`,
+  );
+});
+
+test("single-root baseline: resolver.resolve fetches only from the primary root — no peer roots are consulted", async () => {
+  const shard = await shardForDomain("computers.edu");
+  const url = await registryShardUrl("computers.edu");
+  const entry = { domain: "computers.edu", backend: "gh:alice/arknetz-site-computers-edu", shard, owner: "alice" };
+  const zstUrl = url.replace(/\.json$/, ".json.zst");
+  const seen: string[] = [];
+  const record = <T extends (...args: never[]) => unknown>(fn: T): T =>
+    ((...args: never[]) => {
+      seen.push(String(args[0]));
+      return fn(...args);
+    }) as T;
+  const fetcher = new CachedFetcher(
+    createMemoryCacheStore(),
+    record(mockFetch({ [url]: { status: 200, body: JSON.stringify({ "computers.edu": entry }) } })),
+    record(mockFetchBytes({ [zstUrl]: await compressJson({ "computers.edu": entry }) })),
+  );
+  assert.equal((await new RegistryResolver(fetcher).resolve("computers.edu")).owner, "alice");
+  assert.ok(seen.length > 0, "the resolver did fetch");
+  for (const fetched of seen) {
+    assert.ok(
+      fetched.startsWith(`${RAW_GITHUB_BASE}/${MASTER_GITHUB_USER}/arknetz-registry-`),
+      `resolver fetched outside the primary root: ${fetched}`,
+    );
+  }
+});
+
+test("single-root baseline: manifest fallback is the single default root, not a peer", async () => {
+  const fetcher = new CachedFetcher(createMemoryCacheStore(), mockFetch({}));
+  const { manifest, fromManifest } = await new RegistryResolver(fetcher).manifest();
+  assert.equal(fromManifest, false);
+  assert.equal(manifest.defaultRootRepo, DEFAULT_ROOT_REPO);
 });
 
 test("defaultManifest publishes the directory category list; parseManifest keeps and validates it", () => {

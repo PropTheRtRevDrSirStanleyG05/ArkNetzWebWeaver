@@ -10,6 +10,7 @@ import type { BlockNode, BlockType, SiteDocument, TeamRole } from "./types.js";
 import { applyFormat, clearLink, plainText, runsFromText, setLink } from "./inline.js";
 import type { FormatPatch, InlineRun } from "./inline.js";
 import { compressJson } from "./zstd.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import { publishSite } from "./publish.js";
 import type { GithubFetchFn, PublishResult } from "./publish.js";
 import { siteRepoName } from "./publish.js";
@@ -609,12 +610,17 @@ export class EditorState {
     if (problems.length > 0) {
       return { ok: false, reason: `Cannot publish — document has ${problems.length} problem(s): ${problems[0]}` };
     }
-    const json = JSON.stringify(this.doc, null, 2);
+    // Hunt 9: serialisation inside the try (as in publishSite) —
+    // an unserialisable document returns a friendly failure instead
+    // of throwing, and a raw compression exception never reaches the
+    // status line.
+    let json: string;
     let compressedBytes: number;
     try {
+      json = JSON.stringify(this.doc, null, 2);
       compressedBytes = (await compressJson(this.doc)).length;
     } catch (err) {
-      return { ok: false, reason: `Cannot publish — Zstd compression failed: ${err instanceof Error ? err.message : String(err)}` };
+      return { ok: false, reason: `Cannot publish — Zstd compression failed: ${friendlyErrorMessage(err, "compression")}` };
     }
     return {
       ok: true,

@@ -342,6 +342,34 @@ export class EditorUI {
     (this.$("html-import-input") as HTMLInputElement).addEventListener("change", (e) => void this.handleHtmlImportFile(e));
     (this.$("html-import-url-btn") as HTMLButtonElement).onclick = () => void this.handleHtmlImportUrl();
     this.buildCollabBar();
+    this.wireEditorSettings();
+  }
+
+  /** Hunt 8: at ≤400px Role/Theme hide behind the ⚙ toggle button
+   *  (the bar is 690px tall otherwise). The toggle only shows at
+   *  ≤400px (CSS hides it above) and the collapsed class only hides
+   *  labels inside the ≤400px media query, so above 400px the
+   *  labels are always visible regardless of the class. Collapsed by
+   *  default when the viewport is narrow at wire time; a resize
+   *  does not force a state change — the user's choice sticks.
+   *  (A <details> wrapper was tried first and reverted: Chrome hides
+   *  a closed details' children with an internal content-visibility
+   *  mechanism no author rule can override.) */
+  private wireEditorSettings(): void {
+    const toggle = this.root.ownerDocument.getElementById("editor-settings-toggle") as HTMLButtonElement | null;
+    if (!toggle) return;
+    const bar = this.$("edit-view-btn").parentNode as HTMLElement | null;
+    if (!bar) return;
+    const apply = (collapsed: boolean) => {
+      bar.classList.toggle("an-settings-collapsed", collapsed);
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+    };
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      apply(window.matchMedia("(max-width: 400px)").matches);
+    } else {
+      apply(true);
+    }
+    toggle.addEventListener("click", () => apply(!bar.classList.contains("an-settings-collapsed")));
   }
 
   /** The collaboration strip in the editor bar: Join / Leave, a
@@ -912,8 +940,11 @@ export class EditorUI {
       // "Autosaved locally…" ~500 ms later, or the user never learns
       // why Join did nothing.
       this.statusHoldUntil = Date.now() + 10_000;
-      const message = err instanceof Error ? err.message : String(err);
-      this.setStatus(message);
+      // Hunt 8: the join refusal used to be shown verbatim — the relay
+      // wrapped raw fetch failures, and other startCollab throws can
+      // carry raw text too. Route it through the shared helper like
+      // the Leave path does; plain refusals pass through unchanged.
+      this.setStatus(friendlyErrorMessage(err, "the collaboration relay"));
       return;
     }
     this.startCollabTimer();
@@ -1349,8 +1380,13 @@ export class EditorUI {
     }
     switch (block.type) {
       case "hero": {
-        const title = document.createElement("h1");
-        title.className = "an-ed-text";
+        // Hunt 7: the canvas hero title was an <h1> — with the
+        // reader's title h1 + hero h1 and the preview's pair, an
+        // open editor showed 5 h1s. The hero title is an h2 here
+        // too (same as the reader); .an-ed-hero-title in styles.css
+        // keeps the big h1 look on the canvas.
+        const title = document.createElement("h2");
+        title.className = "an-ed-text an-ed-hero-title";
         title.contentEditable = this.canEdit() ? "true" : "false";
         title.textContent = block.title ?? "";
         title.addEventListener("input", () => this.patchBlock(block, { title: title.textContent ?? "" }));

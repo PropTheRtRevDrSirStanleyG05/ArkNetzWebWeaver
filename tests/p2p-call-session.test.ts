@@ -277,6 +277,13 @@ test("media unavailable: getUserMedia failure fails the call cleanly", async () 
   await assert.rejects(sessionB.accept(), /Could not access/);
   assert.equal(sessionB.state, "failed");
   await assert.rejects(started, /Call failed/);
+  // Hunt 8: the failed-state reason reaches the Calls panel status
+  // line, so it must be the reason code — never the raw
+  // getUserMedia error text ("Permission denied").
+  const failed = b.events.find((e) => e.type === "state" && e.state === "failed");
+  assert.ok(failed, "a failed state event was emitted");
+  assert.equal(failed.type === "state" ? failed.reason : undefined, "media-unavailable");
+  assert.doesNotMatch(JSON.stringify(b.events), /Permission denied/);
 });
 
 test("quality monitor: low bitrate degrades to audio-only, recovery restores video", async () => {
@@ -437,4 +444,29 @@ test("CallManager: invite from a different peer while busy is also declined", as
   assert.equal(b.incoming.length, before);
   sessionA.end();
   sessionB.end();
+});
+
+// --- hunt 9 sweep: busy-decline covers a call being dialled ----------------
+
+test("hunt 9: an invite arriving while a call is being dialled (idle session) is declined busy, not rung", async () => {
+  const { a, b } = makePair();
+  // B created the outgoing session but has not started dialling yet:
+  // the session sits in "idle". An invite for B must still be a
+  // busy-decline — one call at a time in v1, dialling included.
+  const dialling = b.manager.startCall("peer-a", "peer-a@example.arknetz", "voice");
+  assert.equal(dialling.state, "idle");
+  const before = b.incoming.length;
+  await b.manager.routeControl("peer-c", {
+    t: "call-invite",
+    v: "arknetz-media/1",
+    callId: "call-third-peer",
+    fromPeerId: "peer-c",
+    fromAddress: "peer-c@example.arknetz",
+    kind: "voice",
+    at: Date.now(),
+  });
+  await flush();
+  assert.equal(b.incoming.length, before, "no ringing over a call being dialled");
+  dialling.end();
+  void a;
 });

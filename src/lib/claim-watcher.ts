@@ -86,10 +86,23 @@ export async function fetchRegisterIssueState(
   }
   if (res.status !== 200) {
     const detail = await res.text().catch(() => "");
+    // Hunt 8: the raw response body used to be pasted into the reason
+    // verbatim — GitHub answers with JSON ({"message": ...}), so the
+    // editor status line showed raw JSON. Only the API's own message
+    // sentence survives; anything unparseable is dropped, not shown.
+    let detailMsg = "";
+    try {
+      const parsed = JSON.parse(detail) as { message?: unknown };
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        detailMsg = parsed.message.trim().slice(0, 200);
+      }
+    } catch {
+      detailMsg = "";
+    }
     return {
       ok: false,
       status: res.status,
-      reason: `checking issue #${input.number} failed with HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+      reason: `checking issue #${input.number} failed with HTTP ${res.status}${detailMsg ? `: ${detailMsg}` : ""}`,
     };
   }
   const body = (await res.json()) as { state?: unknown };

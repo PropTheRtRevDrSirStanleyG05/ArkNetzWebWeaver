@@ -230,7 +230,16 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       return `<p><a href="${escapeHtml(href)}"${arknetzLinkAttrs(href)} rel="noopener">${renderText(block, options) || escapeHtml(block.href ?? "")}</a></p>`;
     }
     case "hero":
-      return `<section class="an-hero"><h1>${escapeHtml(block.title ?? block.text ?? "")}</h1>${block.subtitle ? `<p class="an-subtitle">${escapeHtml(block.subtitle)}</p>` : ""}</section>`;
+      // Hunt 7: the hero title was an <h1>, so every site with a hero
+      // rendered TWO h1s — the site title (<h1 class="an-title">,
+      // renderer.ts:381) plus the hero — and the editor showed the
+      // same document three times (canvas + preview), landing at 5
+      // h1s with the editor open. The site title stays the page's
+      // one h1; the hero is an h2 that keeps the h1 look via
+      // .an-hero h2 in READER_CSS below. An "h1" content block still
+      // renders <h1> — that is the site author's own heading, not a
+      // second title the renderer adds.
+      return `<section class="an-hero"><h2>${escapeHtml(block.title ?? block.text ?? "")}</h2>${block.subtitle ? `<p class="an-subtitle">${escapeHtml(block.subtitle)}</p>` : ""}</section>`;
     case "nav": {
       const items = (block.items ?? [])
         .map((i) => {
@@ -331,10 +340,17 @@ export const READER_CSS = `
 .an-site{max-width:720px;margin:0 auto;padding:1.5rem;font-family:system-ui,sans-serif;color:var(--an-fg);background:var(--an-bg);line-height:1.6}
 .an-site h1{font-size:2rem;line-height:1.2}.an-site h2{font-size:1.5rem}.an-site h3{font-size:1.25rem}
 .an-site h1,.an-site h2,.an-site h3{overflow-wrap:break-word}
+/* Hunt 7: the hero title is an h2 now (one h1 per page — the site
+   title), but it keeps the h1 look it always had, here and at ≤480px. */
+.an-hero h2{font-size:2rem;line-height:1.2}
 .an-hero{padding:2rem 0;border-bottom:1px solid #e5e7eb;margin-bottom:1rem}
 .an-subtitle{color:var(--an-muted);font-size:1.125rem}
 .an-nav{display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:1rem}
-.an-nav a{color:var(--an-accent);text-decoration:none}
+/* Hunt 7: site nav links were 26px tall — under the 44px tap-target
+   bar on a phone. They are the renderer's own nav (typed nav block),
+   so the renderer makes them thumb-sized; inline links inside
+   paragraphs are untouched. */
+.an-nav a{color:var(--an-accent);text-decoration:none;display:inline-flex;align-items:center;min-height:44px}
 .an-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem}
 .an-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem}
 .an-card{border:1px solid #e5e7eb;border-radius:8px;padding:1rem}
@@ -346,7 +362,7 @@ export const READER_CSS = `
 .an-gallery figure{margin:0}
 .an-docs-sidebar{border-right:1px solid #e5e7eb;padding-right:1rem}
 .an-docs-sidebar ul{list-style:none;padding:0;margin:0}
-@media (max-width:480px){.an-hide-mobile{display:none}.an-site h1{font-size:1.6rem}.an-site pre code{white-space:pre-wrap;overflow-wrap:break-word}}
+@media (max-width:480px){.an-hide-mobile{display:none}.an-site h1{font-size:1.6rem}.an-hero h2{font-size:1.6rem}.an-site pre code{white-space:pre-wrap;overflow-wrap:break-word}}
 @media (min-width:481px) and (max-width:900px){.an-hide-tablet{display:none}}
 @media (min-width:901px){.an-hide-desktop{display:none}}
 blockquote{border-left:3px solid var(--an-accent);margin:1rem 0;padding-left:1rem;color:var(--an-muted)}

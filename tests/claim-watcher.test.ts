@@ -114,6 +114,35 @@ test("fetchRegisterIssueState: 404/401/500 and no token are results, never throw
   assert.equal(server.ok, false);
   if (!server.ok) assert.equal(server.status, 500);
 
+  // Hunt 8: a GitHub error body is JSON, not a sentence — the reason
+  // must carry the API's message, never raw JSON or HTML.
+  const jsonBody = await fetchRegisterIssueState(
+    (async () => ({
+      status: 500,
+      json: async () => ({}),
+      text: async () => JSON.stringify({ message: "API rate limit exceeded", documentation_url: "https://docs.github.com/rest" }),
+    })) as unknown as GithubFetchFn,
+    { owner: "o", repo: "r", number: 42, token: "tok" },
+  );
+  assert.equal(jsonBody.ok, false);
+  if (!jsonBody.ok) {
+    assert.match(jsonBody.reason, /HTTP 500: API rate limit exceeded/);
+    assert.doesNotMatch(jsonBody.reason, /documentation_url|[{"]/);
+  }
+  const htmlBody = await fetchRegisterIssueState(
+    (async () => ({
+      status: 502,
+      json: async () => ({}),
+      text: async () => "<html>Bad Gateway</html>",
+    })) as unknown as GithubFetchFn,
+    { owner: "o", repo: "r", number: 42, token: "tok" },
+  );
+  assert.equal(htmlBody.ok, false);
+  if (!htmlBody.ok) {
+    assert.equal(htmlBody.reason, "checking issue #42 failed with HTTP 502");
+    assert.doesNotMatch(htmlBody.reason, /<html>/);
+  }
+
   const noToken = await fetchRegisterIssueState(issueFetch({ status: 200, state: "open" }).fetchFn, {
     owner: "o",
     repo: "r",

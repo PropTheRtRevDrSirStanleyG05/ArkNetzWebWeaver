@@ -70,6 +70,7 @@ import {
   buildMailFromDraft,
   createIndexedDBDraftStore,
   createMemoryDraftStore,
+  draftWithFields,
   newDraft,
   replyDraft,
   restoreDraft,
@@ -1145,6 +1146,29 @@ test("compose: drafts autosave to the store and restore on reopen", async () => 
   assert.equal(await restoreDraft(store, "draft-nope"), undefined);
 });
 
+// Hunt 7 (draftId): the panel used to mint a new draftId per Save
+// click, so saving twice stored two identical rows. draftWithFields
+// reuses the composed draft's id, so a re-save updates the one row;
+// a genuinely new draft (null existing) still gets a fresh id.
+test("compose: hunt 7 — re-saving the same draft updates one row; a new draft is a new row", async () => {
+  const store = createMemoryDraftStore();
+  const draft = newDraft(ALICE);
+  draft.to = [BOB];
+  draft.subject = "v1";
+  const first = await saveDraft(store, draft);
+  const edited = draftWithFields(first, ALICE, { to: [BOB], cc: [], bcc: [], subject: "v2", body: "" });
+  assert.equal(edited.draftId, first.draftId, "re-save keeps the draft id");
+  await saveDraft(store, edited);
+  const rows = await store.list();
+  assert.equal(rows.length, 1, "saving twice stores exactly one row");
+  assert.equal(rows[0]?.subject, "v2", "the second save updates the content");
+  assert.equal(rows[0]?.draftId, first.draftId);
+  const fresh = draftWithFields(null, ALICE, { to: [BOB], cc: [], bcc: [], subject: "v2", body: "" });
+  assert.notEqual(fresh.draftId, first.draftId, "a new draft gets a new id");
+  await saveDraft(store, fresh);
+  assert.equal((await store.list()).length, 2, "a new draft is a second row");
+});
+
 test("compose: buildMailFromDraft seals so every recipient can open it; BCC stays hidden", async () => {
   const draft = newDraft(ALICE);
   draft.to = [BOB];
@@ -1326,4 +1350,29 @@ test("hunt 6 (R4): mail inbox + draft stores share one database opener (one DB, 
   assert.throws(() => openMailDb(), /IndexedDB is not available/);
   assert.throws(() => createIndexedDBMailStore(), /IndexedDB is not available/);
   assert.throws(() => createIndexedDBDraftStore(), /IndexedDB is not available/);
+});
+
+// --- hunt 9 sweep: mailing-list expand end to end ---------------------------
+
+test("hunt 9: mailing-list expand end to end — expand, seal once, every member opens it", async () => {
+  const store = new MailListStore([
+    {
+      address: "staff@computers.edu",
+      name: "Staff",
+      domain: "computers.edu",
+      members: [BOB, CAROL, DAVE],
+      owner: ALICE,
+      updatedAt: 1,
+    },
+  ]);
+  const { recipients, unknownLists } = store.expandRecipients(["staff@computers.edu"], ALICE);
+  assert.deepEqual(unknownLists, []);
+  assert.deepEqual(recipients, [BOB, CAROL, DAVE]);
+  const env = await sealFor(plainMail({ to: recipients }), [bobKeys, carolKeys, daveKeys]);
+  assert.equal(env.wrappedKeys.length, 3, "one wrapped key per expanded member");
+  for (const keys of [bobKeys, carolKeys, daveKeys]) {
+    const opened = await openMail(env, keys.address, keys.privateKey);
+    assert.equal(opened.subject, "Hello from the protocol");
+    assert.deepEqual(opened.to, recipients);
+  }
 });

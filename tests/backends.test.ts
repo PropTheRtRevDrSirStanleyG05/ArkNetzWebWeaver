@@ -832,6 +832,22 @@ test("mirror status view: names the mirror that answered and the ones that faile
   assert.match(allFailed.summary, /Wayback Machine next/);
 });
 
+// Hunt 8: the non-network branch of mirrorStatusView used to pass the
+// raw error text through verbatim (a TypeError, a bare code). Raw shapes
+// now become a retry sentence; plain copy still passes through.
+test("mirror status view: raw exception text never reaches the failed list", () => {
+  const view = mirrorStatusView([
+    { uri: "gh:a/b/c", url: "u", status: null, error: "TypeError: Failed to fetch", ms: 1 },
+    { uri: "gl:a/b/c", url: "u", status: null, error: "boom", ms: 1 },
+    { uri: "cb:a/b/c", url: "u", status: null, error: "read failed with HTTP 500", ms: 1 },
+  ]);
+  assert.equal(view.failed.length, 3);
+  assert.doesNotMatch(view.failed.join(" "), /TypeError|boom/);
+  assert.match(view.failed[0] ?? "", /could not be reached/);
+  assert.match(view.failed[1] ?? "", /try again/);
+  assert.match(view.failed[2] ?? "", /read failed with HTTP 500/);
+});
+
 test("time machine view: newest first, with an empty note when there are no snapshots", () => {
   const snaps = parseCdxJson(JSON.parse(CDX_BODY) as unknown);
   const view = timeMachineView(RAW_URL, snaps);

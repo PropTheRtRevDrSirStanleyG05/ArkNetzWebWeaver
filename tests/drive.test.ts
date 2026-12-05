@@ -1023,6 +1023,36 @@ test("drag-and-drop: failed backend write surfaces an error and leaves the manif
   assert.deepEqual(await vault.downloadFile(retried[0]?.file?.id as string), data);
 });
 
+// Hunt 8: the drop-progress list renders the upload error verbatim, so
+// a raw network failure used to land in the panel as "Failed to fetch".
+// The result error is now the shared helper's sentence; the progress
+// callback's error field carries the same text.
+test("drag-and-drop: a raw network failure becomes friendly copy, not the raw exception", async () => {
+  class FailingClient extends MemoryClient {
+    override async putBlob(path: string, data: Uint8Array): Promise<void> {
+      // Blobs only — the manifest write during openVault must still
+      // work, or the vault never opens and nothing is exercised.
+      if (path.startsWith("blobs/")) throw new TypeError("Failed to fetch");
+      return super.putBlob(path, data);
+    }
+  }
+  const client = new FailingClient();
+  const vault = await openVault(client);
+  const seen: Array<string | undefined> = [];
+  const failed = await vault.uploadDroppedFiles(
+    [{ path: "unlucky.txt", data: new TextEncoder().encode("no network here") }],
+    null,
+    (p) => {
+      if (p.stage === "error") seen.push(p.error);
+    },
+  );
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0]?.file, null);
+  assert.doesNotMatch(failed[0]?.error ?? "", /TypeError|Failed to fetch/);
+  assert.match(failed[0]?.error ?? "", /Couldn't reach the upload/);
+  assert.deepEqual(seen, [failed[0]?.error]);
+});
+
 test("drag-and-drop: one bad file does not stop the rest; '..' paths are refused per file", async () => {
   const client = new MemoryClient();
   const vault = await openVault(client);
@@ -1294,4 +1324,33 @@ test("drive-ui: bindDriveDropZone reports an unreadable drop via onError, never 
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(errors.length, 1);
   assert.match(errors[0]?.message ?? "", /uploader exploded/);
+});
+
+// --- hunt 9 sweep: dedup + backup edges -------------------------------------
+
+test("hunt 9: chunksNeedingUpload dedups identical chunks inside one file, not just against the manifest", async () => {
+  const chunks = await splitBytes(new TextEncoder().encode("hello world hello world"));
+  const one = chunks[0] as { index: number; hash: string; plaintext: Uint8Array };
+  // The same chunk twice in one file (e.g. a repeated 10 MB block):
+  // only the first copy needs uploading.
+  const dupes = [one, one, one];
+  assert.deepEqual(
+    chunksNeedingUpload(dupes, new Set()).map((c) => c.hash),
+    [one.hash],
+    "within-list duplicates upload once",
+  );
+  assert.deepEqual(chunksNeedingUpload(dupes, new Set([one.hash])), [], "a known hash uploads zero times");
+});
+
+test("hunt 9: backup/restore round-trips an empty backup, and restore still verifies", async () => {
+  const client = new MemoryClient();
+  const vault = await openVault(client);
+  const empty = new Uint8Array(0);
+  const record = await createBackup(vault, "mail", "empty archive", "empty archive", empty);
+  assert.equal(record.size, 0);
+  assert.deepEqual(record.chunkHashes, []);
+  assert.deepEqual(await restoreBackup(vault, record.id), empty);
+  const listed = await listBackups(vault);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.id, record.id);
 });

@@ -44,3 +44,23 @@ test("friendly-error: empty / missing errors still say what to do", () => {
   assert.match(friendlyErrorMessage(new Error(""), "GitHub"), /try again/);
   assert.match(friendlyErrorMessage(undefined, "GitHub"), /try again/);
 });
+
+test("hunt 9: any *Error-named exception becomes a retry sentence, not the raw name", () => {
+  for (const raw of [
+    "QuotaExceededError: The quota has been exceeded.",
+    "NotAllowedError: Permission denied",
+    "SecurityError: The operation is insecure.",
+  ]) {
+    const out = friendlyErrorMessage(new Error(raw), "local storage");
+    assert.doesNotMatch(out, /QuotaExceededError|NotAllowedError|SecurityError|Permission denied|quota has been exceeded/i, raw);
+    assert.match(out, /try again/);
+  }
+});
+
+test("hunt 9: raw JS engine phrasings (circular structure, stack overflow) never leak", () => {
+  const out = friendlyErrorMessage(new Error("Converting circular structure to JSON"), "compression");
+  assert.doesNotMatch(out, /Converting circular structure/);
+  assert.match(out, /try again/);
+  const out2 = friendlyErrorMessage(new Error("Maximum call stack size exceeded"), "compression");
+  assert.doesNotMatch(out2, /Maximum call stack/);
+});

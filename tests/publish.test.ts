@@ -120,3 +120,51 @@ test("PUT 403 surfaces the HTTP status; writer role cannot publish at all", asyn
   assert.match(writer.ok ? "" : writer.reason, /cannot publish/);
   assert.equal(calls.length, 0);
 });
+
+// --- hunt 9 sweep: publish failures are friendly, never raw ------------------
+
+test("hunt 9: a network failure while publishing says couldn't-reach, never 'Failed to fetch'", async () => {
+  const throwing: GithubFetchFn = async () => {
+    throw new TypeError("Failed to fetch");
+  };
+  const result = await publishSite({ doc: DOC, role: OWNER_ROLE, token: "tok", owner: "stanley", repo: "arknetz-site-computers-edu", fetchFn: throwing });
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? "" : result.reason, /Couldn't reach GitHub/);
+  assert.doesNotMatch(result.ok ? "" : result.reason, /Failed to fetch|TypeError/);
+});
+
+test("hunt 9: a GitHub HTTP error surfaces only the API's own message, never the raw body", async () => {
+  const body = JSON.stringify({ message: "API rate limit exceeded for user ID 123.", documentation_url: "https://docs.github.com/x" });
+  const fetchFn: GithubFetchFn = async (url, init) => {
+    if (init.method === "GET") return { status: 404, json: async () => ({}), text: async () => "Not Found" };
+    return { status: 403, json: async () => JSON.parse(body), text: async () => body };
+  };
+  const result = await publishSite({ doc: DOC, role: OWNER_ROLE, token: "tok", owner: "stanley", repo: "arknetz-site-computers-edu", fetchFn });
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? "" : result.reason, /HTTP 403/);
+  assert.match(result.ok ? "" : result.reason, /API rate limit exceeded/);
+  assert.doesNotMatch(result.ok ? "" : result.reason, /documentation_url|docs\.github\.com/);
+});
+
+test("hunt 9: a non-JSON GitHub error body is dropped, not pasted into the reason", async () => {
+  const html = "<html><body>Bad Gateway — upstream exploded</body></html>";
+  const fetchFn: GithubFetchFn = async (url, init) => {
+    if (init.method === "GET") return { status: 502, json: async () => ({}), text: async () => html };
+    return { status: 201, json: async () => ({}), text: async () => "" };
+  };
+  const result = await publishSite({ doc: DOC, role: OWNER_ROLE, token: "tok", owner: "stanley", repo: "arknetz-site-computers-edu", fetchFn });
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? "" : result.reason, /HTTP 502/);
+  assert.doesNotMatch(result.ok ? "" : result.reason, /Bad Gateway|upstream exploded|<html>/);
+});
+
+test("hunt 9: a compression failure while publishing never shows the raw JS exception", async () => {
+  // A circular document makes JSON.stringify throw inside compressJson.
+  const circular = { ...DOC, blocks: DOC.blocks } as unknown as SiteDocument;
+  (circular as unknown as Record<string, unknown>).self = circular;
+  const { fetchFn } = mockGitHub("new");
+  const result = await publishSite({ doc: circular, role: OWNER_ROLE, token: "tok", owner: "stanley", repo: "arknetz-site-computers-edu", fetchFn });
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? "" : result.reason, /compression failed/i);
+  assert.doesNotMatch(result.ok ? "" : result.reason, /Converting circular structure|circular/);
+});

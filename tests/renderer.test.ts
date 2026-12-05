@@ -16,6 +16,38 @@ test("basic blocks render as semantic HTML", () => {
   assert.match(renderBlock({ type: "code", language: "ts", text: "const x=1" }), /<pre><code data-language="ts">/);
 });
 
+// Hunt 7: the hero title was an <h1>, so every site with a hero
+// rendered TWO h1s (site title + hero) — five with the editor open
+// (canvas + preview re-render the same document). The site title
+// stays the page's one h1; the hero is an h2 that keeps the h1 look
+// via .an-hero h2 in READER_CSS. An author's own "h1" block still
+// renders <h1> — that is their heading, not a second title.
+test("hunt 7: hero renders as h2 — one h1 per rendered site document", () => {
+  assert.equal(
+    renderBlock({ type: "hero", title: "The zero-server web", subtitle: "Sub" }),
+    '<section class="an-hero"><h2>The zero-server web</h2><p class="an-subtitle">Sub</p></section>',
+  );
+  assert.equal(renderBlock({ type: "h1", text: "Hello" }), "<h1>Hello</h1>");
+  const doc: SiteDocument = {
+    domain: "welcome.arknetz",
+    title: "Welcome to ArkNetzWebWeaver",
+    nav: [{ label: "Home", href: "arknetz://welcome.arknetz" }],
+    blocks: [{ type: "hero", title: "The zero-server web", subtitle: "Sub" }],
+  };
+  const html = renderSiteDocument(doc);
+  assert.equal((html.match(/<h1/g) ?? []).length, 1, "exactly one h1: the site title");
+  assert.match(html, /<h2>The zero-server web<\/h2>/);
+  assert.match(html, /<nav class="an-nav">/);
+});
+
+// Hunt 7: the hero keeps its h1 look at both sizes, and the site nav
+// links are 44px tap targets (they were 26px tall on a phone).
+test("hunt 7: READER_CSS keeps the hero h1 look and sizes nav links to 44px", () => {
+  assert.match(READER_CSS, /\.an-hero h2\{font-size:2rem;line-height:1\.2\}/);
+  assert.match(READER_CSS, /@media \(max-width:480px\)\{[\s\S]*?\.an-hero h2\{font-size:1\.6rem\}/);
+  assert.match(READER_CSS, /\.an-nav a\{[^}]*min-height:44px/);
+});
+
 test("img/video/audio accept IA hotlinks and reject tracker / non-https URLs", () => {
   const ia = "https://archive.org/download/item/photo.webp";
   assert.match(renderBlock({ type: "img", src: ia, alt: "Sunset" }), /<img src="https:\/\/archive\.org\/download\/item\/photo\.webp"/);

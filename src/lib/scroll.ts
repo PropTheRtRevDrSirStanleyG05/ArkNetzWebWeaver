@@ -76,3 +76,20 @@ export function isTopHiddenBelowTopbar(
   const top = el.getBoundingClientRect().top;
   return top < barH + gap || top > viewport.innerHeight;
 }
+
+/** Scroll the sidebar's Internet Archive settings into view below
+ *  the sticky topbar — the landing half of the Settings panel's
+ *  "show me the sidebar settings" button (hunt 7). The panel points
+ *  at the sidebar, but the sidebar is hidden while any panel is
+ *  active, so the button first switches back to Browse (via the
+ *  Browse nav button — the real navigation path, which unhides the
+ *  layout) and then lands here. No-ops without a document, without
+ *  a window, or when the heading is absent — a failed scroll must
+ *  never break the navigation it was attached to. */
+export function scrollToSidebarSettings(): void {
+  const d = (globalThis as unknown as { document?: { querySelector(s: string): ScrollTarget | null } }).document;
+  if (!d || typeof d.querySelector !== "function") return;
+  const el = d.querySelector("#ia-settings-heading");
+  if (!el) return;
+  scrollBelowTopbar(el);
+}

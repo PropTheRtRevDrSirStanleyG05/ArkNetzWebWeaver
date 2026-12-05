@@ -216,6 +216,32 @@ export async function saveDraft(store: DraftStore, draft: MailDraft): Promise<Ma
   return saved;
 }
 
+/** Fields the compose form edits, as read from the panel inputs. */
+export interface ComposeFields {
+  to: MailAddress[];
+  cc: MailAddress[];
+  bcc: MailAddress[];
+  subject: string;
+  body: string;
+}
+
+/** Build the draft the panel saves/sends from the form fields,
+ *  REUSING the draft already being composed when there is one.
+ *  Hunt 7 (draftId): the old panel handlers called newDraft() on
+ *  every Save/Send click, so saving twice stored two identical rows
+ *  under two ids — the store keys by draftId, so re-saving the same
+ *  draft must keep its id. A null `existing` (a fresh compose, or
+ *  one whose draft was resolved by a send) mints a fresh id, so a
+ *  genuinely new draft still gets a new row. */
+export function draftWithFields(
+  existing: MailDraft | null,
+  from: MailAddress,
+  fields: ComposeFields,
+): MailDraft {
+  const base = existing ?? newDraft(from);
+  return { ...base, from, ...fields };
+}
+
 /** Restore a draft on reopen (returns undefined when it is gone). */
 export async function restoreDraft(
   store: DraftStore,

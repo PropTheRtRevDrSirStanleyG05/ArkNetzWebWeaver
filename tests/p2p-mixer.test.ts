@@ -329,3 +329,29 @@ test("group call: leave clears state and announces", () => {
   assert.equal(group.mode, "mesh");
   assert.ok(sent.some((m) => m.t === "group-leave"));
 });
+
+// --- hunt 9 sweep: late joiners learning the mixer -------------------------
+
+test("hunt 9: a mixer-elect that arrives before the mixer's group-join is remembered, not dropped", () => {
+  const peer = makeGroupPeer("self", false);
+  peer.group.join();
+  peer.group.addParticipant("alice", "alice@example.arknetz", true, 5000, 0.9);
+  // The election broadcast reaches this peer before the mixer's own
+  // group-join (reordered delivery): the mixer is not known yet.
+  peer.group.handleControl({ t: "mixer-elect", groupId: "group-test-1", mixerPeerId: "mix", electedBy: "alice" });
+  assert.equal(peer.group.mixerPeerId, null, "an unknown mixer is not installed yet");
+  // The mixer's group-join arrives: the remembered election applies.
+  peer.group.addParticipant("mix", "mix@example.arknetz", true, 9000, 0.9);
+  assert.equal(peer.group.mixerPeerId, "mix", "the late joiner learns the mixer from the remembered election");
+  assert.equal(peer.group.mode, "mixer");
+});
+
+test("hunt 9: a mixer-lost for the remembered mixer clears the pending election", () => {
+  const peer = makeGroupPeer("self", false);
+  peer.group.join();
+  peer.group.handleControl({ t: "mixer-elect", groupId: "group-test-1", mixerPeerId: "mix", electedBy: "alice" });
+  peer.group.handleControl({ t: "mixer-lost", groupId: "group-test-1", mixerPeerId: "mix", reason: "mixer left" });
+  peer.group.addParticipant("mix", "mix@example.arknetz", true, 9000, 0.9);
+  assert.equal(peer.group.mixerPeerId, null, "a lost mixer is not installed when it later joins");
+  assert.equal(peer.group.mode, "mesh");
+});

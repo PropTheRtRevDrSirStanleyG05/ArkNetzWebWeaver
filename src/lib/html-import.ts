@@ -30,6 +30,7 @@
 // but renders bulleted.
 
 import { MAX_LIST_DEPTH, MAX_LIST_ITEMS, MAX_TABLE_COLS, MAX_TABLE_ROWS, newBlockId } from "./blocks.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import { isSafeUrl, MAX_DATA_URL_CHARS, normalizeRuns, plainText } from "./inline.js";
 import type { InlineFormat, InlineRun } from "./inline.js";
 import type { BlockNode, ListItem, SiteDocument, TableCell } from "./types.js";
@@ -1119,13 +1120,15 @@ export function importHtml(source: string, opts: HtmlImportOptions = {}): HtmlIm
     }
     return { doc, imported: blocks.length, skipped, skippedByReason: { ...ctx.skippedByReason }, notes };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    // Hunt 9: the note reaches the editor status line verbatim
+    // (editor-ui applyHtmlImport), so a raw exception must become a
+    // plain sentence here; plain-English errors pass through.
     return {
       doc: emptyDocument(domain, fallbackTitle),
       imported: 0,
       skipped: 1,
       skippedByReason: { importError: 1 },
-      notes: [`Import failed (${message}) — returned an empty document instead of throwing.`],
+      notes: [`Import failed — ${friendlyErrorMessage(err, "the import")} — returned an empty document instead of throwing.`],
     };
   }
 }
@@ -1174,7 +1177,8 @@ export async function importHtmlFromUrl(
     const result = importHtml(text, { ...opts, baseUrl: opts.baseUrl ?? url });
     return { ...result, sourceUrl: url };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return empty(`Fetching ${url} failed (${message}), so the document is empty.`);
+    // Hunt 9: same rule as importHtml — the note reaches the status
+    // line, so a bare network failure becomes couldn't-reach.
+    return empty(`Fetching ${url} failed — ${friendlyErrorMessage(err, "the page")}, so the document is empty.`);
   }
 }

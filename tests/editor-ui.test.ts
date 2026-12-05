@@ -338,7 +338,22 @@ const fakeWindow = {
   // side effects the assertions do not need.
   setTimeout: (): number => 0,
   clearTimeout: (): void => {},
+  // Hunt 8: one-shot matchMedia read for the editor-settings toggle
+  // (wireEditorSettings). `matches` is a live getter so a test can
+  // set the breakpoint before opening the editor.
+  matchMedia: (query: string) => ({
+    media: query,
+    get matches() {
+      return settingsMqMatches;
+    },
+    addEventListener: (): void => {},
+    removeEventListener: (): void => {},
+  }),
 };
+
+// Hunt 8: the (max-width: 400px) query state for fake matchMedia.
+// Narrow (matches = true) by default.
+let settingsMqMatches = true;
 
 function setSelection(editable: FakeElement, text: string, start: number, end: number): void {
   fakeWindow.selection = new FakeSelection([new FakeRange(text, start, end, editable)]);
@@ -355,6 +370,7 @@ function buildStaticDom(doc: FakeDocument): FakeElement {
   const ids: Array<[string, string]> = [
     ["edit-view-btn", "button"],
     ["editor-status", "span"],
+    ["editor-settings-toggle", "button"],
     ["role-select", "select"],
     ["theme-select", "select"],
     ["mode-btn", "button"],
@@ -398,6 +414,8 @@ function setup(): { ui: EditorUI; fakeDoc: FakeDocument; root: FakeElement } {
   (globalThis as unknown as { document: FakeDocument }).document = fakeDoc;
   (globalThis as unknown as { window: typeof fakeWindow }).window = fakeWindow;
   fakeWindow.selection = null;
+  // Hunt 8: narrow viewport by default.
+  settingsMqMatches = true;
   const root = buildStaticDom(fakeDoc);
   const opts: EditorUiOptions = {
     getIaKeys: () => null,
@@ -696,6 +714,35 @@ test("Nit (a): viewer role status ends with a single period, not a double", () =
 });
 
 // ---------------------------------------------------------------------------
+// Hunt 8 — editor settings toggle collapses Role/Theme at <=400px
+// ---------------------------------------------------------------------------
+
+test("hunt 8: editor settings toggle collapses Role/Theme at <=400px, open above it", () => {
+  const { ui, fakeDoc, root } = setup();
+  const toggle = fakeDoc.getElementById("editor-settings-toggle") as unknown as FakeElement;
+  // Narrow default: collapsed, so Role/Theme hide behind the toggle.
+  ui.open(freshDoc());
+  assert.equal(root.classList.contains("an-settings-collapsed"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  // One tap opens: the class lifts and aria-expanded flips.
+  toggle.fire("click");
+  assert.equal(root.classList.contains("an-settings-collapsed"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  // A second tap collapses again.
+  toggle.fire("click");
+  assert.equal(root.classList.contains("an-settings-collapsed"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+});
+
+test("hunt 8: editor settings start open above 400px", () => {
+  const { ui, root } = setup();
+  // setup() resets the narrow default, so flip it before opening.
+  settingsMqMatches = false;
+  ui.open(freshDoc());
+  assert.equal(root.classList.contains("an-settings-collapsed"), false);
+});
+
+// ---------------------------------------------------------------------------
 // B5 — app-wide dark mode
 // ---------------------------------------------------------------------------
 
@@ -789,4 +836,21 @@ test("D2: resolveCollabSiteOwner prefers the document owner, falls back to the s
   assert.equal(resolveCollabSiteOwner("   ", "bob"), "bob", "a blank owner is unknown");
   assert.equal(resolveCollabSiteOwner("alice", null), "alice");
   assert.equal(resolveCollabSiteOwner(null, null), "");
+});
+
+// Hunt 7: the canvas hero title was an <h1> — with the reader's
+// title h1 + hero h1 and the preview's pair, an open editor showed 5
+// h1s. The hero title is an h2 here too (same as the reader) and
+// keeps the big look via .an-ed-hero-title in styles.css.
+test("hunt 7: canvas hero title is an h2, and the canvas holds no h1", () => {
+  const { ui, fakeDoc } = setup();
+  const doc = freshDoc();
+  doc.blocks = [{ type: "hero", title: "The zero-server web", subtitle: "Sub" }];
+  ui.open(doc);
+  const canvas = fakeDoc.getElementById("editor-canvas") as FakeElement;
+  const titles = findAll(canvas, (el) => el.className.split(" ").includes("an-ed-hero-title"));
+  assert.equal(titles.length, 1);
+  assert.equal(titles[0]!.tagName.toLowerCase(), "h2");
+  assert.equal(titles[0]!.textContent, "The zero-server web");
+  assert.equal(findAll(canvas, (el) => el.tagName.toLowerCase() === "h1").length, 0);
 });

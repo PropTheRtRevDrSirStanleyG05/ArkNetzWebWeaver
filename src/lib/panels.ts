@@ -7,13 +7,23 @@
 // Pure renderers live in renderPanelHtml() so tests can exercise them
 // without a DOM; mountPanels() adds the nav + button wiring.
 import { APP_PANELS, visiblePanelsForLogin, type ArkNetzApp } from "./app.js";
-import { scrollBelowTopbar } from "./scroll.js";
+import { scrollBelowTopbar, scrollToSidebarSettings } from "./scroll.js";
 import { MASTER_GITHUB_USER } from "./config.js";
 import { ADMIN_COPY, buildAdminPanelViewModel } from "./moderation-ui.js";
-import { availabilityMessage, CLAIM_COPY, claimSteps } from "./domains-ui.js";
-import { checkDomainAvailability, normalizeDomain } from "./domains.js";
+import { availabilityMessage, CLAIM_COPY, buildDelegationViewModel, claimSteps } from "./domains-ui.js";
+import { addDelegation, checkDomainAvailability, normalizeDomain, removeDelegation } from "./domains.js";
+import type { DelegationsMap } from "./domains.js";
 import { accountSwitcherPillView, tosAcceptanceView } from "./network/accounts-ui.js";
 import { backendPickerView } from "./network/backends-ui.js";
+import {
+  addRoot,
+  defaultRootList,
+  moveRoot,
+  removeRoot,
+  setPrimary,
+  type RootRegistryList,
+} from "./roots.js";
+import { renderRootRegistriesHtml, rootRegistriesListView } from "./network/roots-ui.js";
 import { wireWaybackPanel } from "./network/wayback-ui.js";
 import { waybackFetch } from "./network/wayback.js";
 import { renderBackendsPanelHtml, mountBackendsPanel } from "./network/backends-panel.js";
@@ -34,18 +44,19 @@ import { CALLS_NO_WEBRTC_COPY, mountCallsPanel, renderCallsPanelHtml } from "./p
 import { defaultTelemetrySettings, emptyStats } from "./viewer/stats.js";
 import { friendlyErrorMessage } from "./friendly-error.js";
 import type { SiteStats, TelemetrySettings } from "./viewer/stats.js";
-import { bundleSummary, createOfflineBlobUrls, openBundle, packSiteOffline, rewriteOfflineDoc } from "./viewer/offline.js";
+import { bundleFilename, bundleSummary, createOfflineBlobUrls, openBundle, packSiteOffline, rewriteOfflineDoc } from "./viewer/offline.js";
 import {
   collectMediaForBundle,
   type MediaCache,
   type MediaFetchBytesFn,
 } from "./viewer/media-cache.js";
 import { buildNewlyUpdatedFeed, buildTrendingFeed } from "./viewer/search.js";
-import { newDraft, saveDraft, validateDraft, validateMailAddress } from "./mail/compose.js";
+import { draftWithFields, saveDraft, validateDraft, validateMailAddress } from "./mail/compose.js";
 import type { MailDraft } from "./mail/compose.js";
 import type { MailKeypair } from "./mail/types.js";
 import { inboxViewModel, MAIL_NO_KEY_COPY, MAIL_ONLY_PROTOCOL_NOTICE } from "./mail/mail-ui.js";
-import { bindDriveDropZone, DropUploadTracker, DROP_ZONE_COPY, fileListView, HONEST_LIMITS_COPY, quotaView } from "./drive/drive-ui.js";
+import { bindDriveDropZone, DropUploadTracker, DROP_ZONE_COPY, fileListView, HONEST_LIMITS_COPY, pooledDriveView, quotaView } from "./drive/drive-ui.js";
+import type { PooledVault } from "./drive/pooled.js";
 import type { VaultManager } from "./drive/drive.js";
 import type { VaultFile } from "./drive/types.js";
 import type { SiteDocument } from "./types.js";
@@ -106,6 +117,13 @@ export interface PanelHostOptions {
    *  startGitHubSignIn). The panel only renders the button; the shell
    *  owns the flow. Absent in tests — the button then says so. */
   onSignInWithGitHub?: () => void;
+  /** Accounts panel: the stored Root Registries list (hunt 9). Absent
+   *  in tests — the panel then renders the default single root. */
+  getRootList?: () => Promise<RootRegistryList>;
+  /** Accounts panel: persist a changed Root Registries list. The
+   *  shell also re-points the resolver at the new list. Absent in
+   *  tests — the buttons then report that nothing is persisted. */
+  setRootList?: (next: RootRegistryList) => Promise<void>;
   /** Offline panel: the media-byte cache (hunt 6). Absent in tests —
    *  the panel then packs with no media, exactly as before. */
   mediaCache?: MediaCache;
@@ -140,10 +158,32 @@ export interface PanelState {
    *  button recorded into a throwaway store, so the acceptance never
    *  survived a panel switch even within the session. */
   tosStore: TosStore;
+  /** The draft currently being composed in this mount (hunt 7): the
+   *  Save/Send handlers reuse its draftId, so re-saving updates the
+   *  same row instead of minting a duplicate. Null until the first
+   *  save, and cleared when a send resolves the draft. */
+  mailDraft: MailDraft | null;
+  /** Vaults opened in this mount, for the pooled multi-account view
+   *  (hunt 7): each entry keeps the vault handle + the backend it
+   *  was opened with, bound to the signed-in account. Per-account
+   *  vaults stay separate unless pooled — the pooled view only ever
+   *  reads them together, it never moves a file between accounts. */
+  pooledVaults: PooledVault[];
+  /** Sub-delegations staged in this mount (hunt 7): subdomain →
+   *  backend target, for the parent domain in delegationParent.
+   *  Staged only — publishing writes delegations.json.zst to the
+   *  site repo, which needs a live GitHub round-trip (not run here). */
+  delegations: DelegationsMap;
+  /** Parent domain the sub-delegation screen is managing. */
+  delegationParent: string;
+  /** Last Root Registries outcome (hunt 9): shown under the list
+   *  after an add/remove/reorder/primary change survives the
+   *  re-render. Null until the first change in this mount. */
+  rootListStatus: string | null;
 }
 
 export function createPanelState(): PanelState {
-  return { mailKeypair: null, mailAddress: "", vaultLabel: null, vault: null, vaultFiles: [], tosStore: createPersistentTosStore() };
+  return { mailKeypair: null, mailAddress: "", vaultLabel: null, vault: null, vaultFiles: [], tosStore: createPersistentTosStore(), mailDraft: null, pooledVaults: [], delegations: {}, delegationParent: "", rootListStatus: null };
 }
 
 function esc(s: string): string {
@@ -201,6 +241,76 @@ async function p2pDeps(app: ArkNetzApp): Promise<P2PPanelDeps> {
   };
 }
 
+/** Pooled-drive section for the ArkDrive panel (hunt 7): the
+ *  PooledDrive view existed but was never referenced by any panel.
+ *  With no vault open yet it says so plainly; with vaults it shows
+ *  the pooled totals + per-account groups from pooledDriveView().
+ *  A view that cannot be read never breaks the panel — the vault
+ *  above stays open and the section says what failed. */
+async function pooledDriveSection(app: ArkNetzApp, state: PanelState): Promise<string> {
+  if (state.pooledVaults.length === 0) {
+    return section(
+      "Pooled drive",
+      `<p class="an-note">No vaults pooled yet — open a vault above and it appears here, grouped under the account that owns it. Vaults stay separate unless pooled: a file is never stored in another account's vault.</p>`,
+    );
+  }
+  try {
+    const vm = pooledDriveView(await app.pooledDrive(state.pooledVaults).view());
+    return section(
+      "Pooled drive",
+      `<p>${esc(vm.totalUsedLabel)} used of ${esc(vm.totalQuotaLabel)} across ${vm.vaultCount} vault${vm.vaultCount === 1 ? "" : "s"} · ${vm.totalFiles} file${vm.totalFiles === 1 ? "" : "s"} in total.</p>` +
+        vm.byAccount
+          .map(
+            (g) =>
+              `<p><strong>${esc(g.accountLabel)}</strong> — ${g.vaultLabels.map((v) => esc(v)).join("; ")}</p>`,
+          )
+          .join("") +
+        `<ul>${vm.quotas.map((q) => `<li>${esc(q.backendLabel)} — ${esc(q.repo)}: ${esc(q.usedLabel)} of ${esc(q.quotaLabel)} used</li>`).join("")}</ul>`,
+    );
+  } catch (e) {
+    return section(
+      "Pooled drive",
+      `<p class="an-note">The pooled view could not be read (${esc(friendlyErrorMessage(e, "the vaults"))}) — the vault above is still open; switch away from this panel and back to retry.</p>`,
+    );
+  }
+}
+
+/** The sub-delegation list rows, as plain HTML. Factored out of the
+ *  section so the add/revoke handlers can refresh just the list
+ *  (the status line survives — a full re-render would wipe it). */
+function delegationListHtml(delegations: DelegationsMap, signedIn: boolean): string {
+  const rows = Object.entries(delegations);
+  if (rows.length === 0) return `<p class="an-note">No sub-delegations yet for this domain.</p>`;
+  return `<ul>${rows
+    .map(
+      ([sub, target]) =>
+        `<li>${esc(sub)} → ${esc(target)} <button type="button" data-revoke-sub="${esc(sub)}"${signedIn ? "" : " disabled"}>Revoke</button></li>`,
+    )
+    .join("")}</ul>`;
+}
+
+/** Sub-delegation screen for the Domains panel (hunt 7): the
+ *  delegation logic + view model existed but had no caller, and the
+ *  panel said so. List / add / revoke are real and in-session;
+ *  owner-only is enforced as sign-in-gated editing, and the copy
+ *  stays honest about the part that still needs a live GitHub
+ *  round-trip (publishing delegations.json.zst to the site repo). */
+function subDelegationsHtml(state: PanelState, opts: PanelHostOptions): string {
+  const signedIn = opts.getGithubLogin?.() != null;
+  const login = opts.getGithubLogin?.() ?? null;
+  return (
+    `<p class="an-note">Sub-delegation lets a subdomain of your domain point at someone else's site repo — for example ai.computers.edu → gh:sarah/ai-blog. Only the domain owner can add or revoke one${signedIn ? ` — you are signed in as ${esc(login ?? "")}.` : ", so sign in with GitHub first."}</p>` +
+    `<p class="an-note">Registrar scope (sub_moderation.json.zst in your site repo): as registrar you can moderate content on your domain and its delegated subdomains — Root Master patches outrank yours, and your file can never carry a root-master patch.</p>` +
+    `<label>Parent domain <input id="an-deleg-parent" type="text" placeholder="computers.edu" value="${esc(state.delegationParent)}"></label>
+     <label>Subdomain <input id="an-deleg-sub" type="text" placeholder="ai.computers.edu"></label>
+     <label>Target site <input id="an-deleg-target" type="text" placeholder="gh:sarah/ai-blog"></label>
+     <button id="an-deleg-add-btn" type="button"${signedIn ? "" : " disabled"}>Delegate subdomain</button>
+     <div id="an-deleg-status" role="status"></div>
+     <div id="an-deleg-list">${delegationListHtml(state.delegations, signedIn)}</div>` +
+    `<p class="an-note">Changes above are staged in this session. Publishing them writes delegations.json.zst to the site repo — that needs a live GitHub round-trip, so it is not done from this screen yet.</p>`
+  );
+}
+
 /** Render one panel to HTML from the live app services. No DOM needed. */
 export async function renderPanelHtml(
   app: ArkNetzApp,
@@ -216,7 +326,7 @@ export async function renderPanelHtml(
     case "browse":
       return h + note("The reader is the browse surface — use the address bar and tabs above. Guest browsing needs no sign-in.");
     case "builder":
-      return h + note("The visual builder edits the document the reader is showing — use the ✎ Edit site button above.");
+      return h + note("The visual builder edits the document the reader is showing — use the ✎ Edit site button — in the menu on a phone, in the toolbar on a desktop.");
     case "mail": {
       if (!state.mailKeypair) {
         return (
@@ -254,6 +364,8 @@ export async function renderPanelHtml(
       const quota = state.vaultLabel
         ? quotaView({ backend: { kind: "gh", uri: state.vaultLabel, repo: state.vaultLabel, accountId: "" } as never, fileCount: 0, folderCount: 0, blobCount: 0, usedBytes: 0, quotaBytes: 0, usedRatio: 0 })
         : null;
+      // Hunt 7: the pooled multi-account view, wired in at last.
+      const pooled = await pooledDriveSection(app, state);
       return (
         h +
         note(HONEST_LIMITS_COPY.title + " — " + HONEST_LIMITS_COPY.quota) +
@@ -280,7 +392,8 @@ export async function renderPanelHtml(
             : quota
               ? `<p>${esc(quota.usedLabel)} used of ${esc(quota.quotaLabel)} in ${esc(quota.repo)}.</p>`
               : `<p><strong>${esc(fileListView([]).copy.heading)}</strong> — ${esc(fileListView([]).copy.body)}</p>`,
-        )
+        ) +
+        pooled
       );
     }
     case "search": {
@@ -366,16 +479,20 @@ export async function renderPanelHtml(
         ) +
         section(
           "Sub-delegations",
-          `<p class="an-note">Sub-delegation (letting ai.yourdomain point at someone else's site repo) is defined in the protocol — delegations.json.zst in the site repo — but there is no in-app screen for it yet. Until one lands, delegations are managed by editing that file in the site repo directly.</p>`,
+          subDelegationsHtml(state, opts),
         )
       );
     }
     case "moderation": {
-      const vm = buildAdminPanelViewModel(null, [], []);
+      // Hunt 8: the login used to be hardcoded to null, so even the
+      // Root Master — for whom the nav shows the button — always got
+      // the "only visible to the Root Master" note. Pass the real
+      // session login; guests still get the hidden message.
+      const vm = buildAdminPanelViewModel(opts.getGithubLogin?.() ?? null, [], []);
       return (
         h +
         (vm.visible
-          ? section("Root Master admin", `<p>${esc(vm.intro)}</p>`)
+          ? section("Root Master admin", `<p>${esc(vm.intro)}</p><p>${esc(vm.emptyMessage)}</p>`)
           : note(ADMIN_COPY.hiddenMessage))
       );
     }
@@ -387,13 +504,18 @@ export async function renderPanelHtml(
       const githubStatus = activeGithub
         ? `Signed in with GitHub as ${activeGithub.username ?? activeGithub.label}${app.keyring.isMasterAdmin() ? " — Root Master" : ""}.`
         : "Not signed in with GitHub. Publishing, claiming a domain, and sending mail need sign-in.";
+      // Hunt 9: the stored Root Registries list (primary + optional
+      // secondary community registries). Absent in tests — the default
+      // single root renders, exactly as before.
+      const rootList = opts.getRootList ? await opts.getRootList() : defaultRootList();
       return (
         h +
         section("Accounts", `<p>${esc(pill.pillLabel)} — ${pill.signedInCount} account${pill.signedInCount === 1 ? "" : "s"} signed in. ${pill.masterBadgeVisible ? esc(pill.masterBadgeLabel) : "Root Master controls appear only when the active GitHub account is " + MASTER_GITHUB_USER + "."}</p>
          <p class="an-note">The keyring ${app.keyring.isUnlocked ? "is unlocked" : "is locked"} — profiles are encrypted in IndexedDB under your passphrase. One-click switching across gh:/gl:/cb:/ia:/hf:/wm: needs linked accounts; ${pill.signedInCount === 0 ? "none are linked yet." : "switch from the pill in the top bar."}</p>`) +
         section("GitHub sign-in", `<p>${esc(githubStatus)}</p><p class="an-note">Sign-in uses GitHub's device flow: the app shows you a short code, you enter it at github.com/device in your browser, and GitHub sends the app a token directly — no client secret lives on the device, and nothing needs to redirect back. If Device Flow is not enabled on the OAuth App yet, the app says so exactly and offers the redirect sign-in as a fallback. The signed-in account joins the keyring above like any other backend account.</p><button id="an-github-signin-btn" type="button">Sign in with GitHub</button><div id="an-github-signin-status" role="status"></div>`) +
         section("Keyring", `<p class="an-note">The keyring holds every backend account's token, encrypted under one vault passphrase. It must be unlocked before a signed-in account can be saved — a GitHub sign-in while it is locked works for this session only. ${app.keyring.isUnlocked ? "Unlocked." : "Locked."}</p><label>Vault passphrase <input id="an-keyring-pass" type="password" autocomplete="current-password"></label> <button id="an-keyring-unlock-btn" type="button">Unlock keyring</button> <button id="an-keyring-lock-btn" type="button">Lock keyring</button><div id="an-keyring-status" role="status"></div>`) +
-        section("Acceptable Use", `<p>${esc(tosVm.note)}</p>${tosVm.accepted ? `<p>Accepted ${esc(tosVm.acceptedAtDisplay ?? tosVm.acceptedAt ?? "")} — recorded on this device.</p>` : `<button id="an-tos-accept-btn" type="button">${esc(tosVm.label)}</button>`}<div id="an-tos-status" role="status"></div>`)
+        section("Acceptable Use", `<p>${esc(tosVm.note)}</p>${tosVm.accepted ? `<p>Accepted ${esc(tosVm.acceptedAtDisplay ?? tosVm.acceptedAt ?? "")} — recorded on this device.</p>` : `<button id="an-tos-accept-btn" type="button">${esc(tosVm.label)}</button>`}<div id="an-tos-status" role="status"></div>`) +
+        section("Root Registries", renderRootRegistriesHtml(rootRegistriesListView(rootList, state.rootListStatus ?? undefined)))
       );
     }
     case "wayback": {
@@ -423,7 +545,7 @@ export async function renderPanelHtml(
       return renderCallsPanelHtml(controller.viewModel());
     }
     case "settings":
-      return h + note("Internet Archive and GitHub settings live in the sidebar — below the reader on a phone — link IA keys there to enable stealth upload, and sign in with GitHub to enable Publish.");
+      return h + note("Internet Archive and GitHub settings live in the sidebar — below the reader on a phone — link IA keys there to enable stealth upload, and sign in with GitHub to enable Publish.") + `<button id="an-settings-goto-btn" type="button">Show the sidebar settings</button>`;
     default:
       return h + note("This panel is registered but has no renderer yet.");
   }
@@ -456,6 +578,16 @@ export async function wirePanel(
     setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
   });
 
+  // Settings: jump to the sidebar settings the panel names. The
+  // nav-button click reuses the real navigation path (showReader +
+  // showPanel('browse') unhides main synchronously), so the scroll
+  // lands after the layout is visible.
+  if (panelId === "settings") {
+    $("an-settings-goto-btn")?.addEventListener("click", () => {
+      document.querySelector<HTMLButtonElement>('button[data-panel="browse"]')?.click();
+      scrollToSidebarSettings();
+    });
+  }
   if (panelId === "mail" && !state.mailKeypair) {
     $("an-mail-keypair-btn")?.addEventListener("click", () => {
       const addr = ($("an-mail-address") as HTMLInputElement | null)?.value.trim() ?? "";
@@ -512,13 +644,17 @@ export async function wirePanel(
       const subject = ($("an-mail-subject") as HTMLInputElement | null)?.value ?? "";
       const body = ($("an-mail-body") as HTMLTextAreaElement | null)?.value ?? "";
       const status = $("an-mail-draft-status");
-      const draft = { ...newDraft(state.mailAddress), to: to ? [to] : [], cc, bcc, subject, body };
+      // Hunt 7 (draftId): reuse the draft already being composed —
+      // a fresh newDraft() per click used to mint a new id each time,
+      // so saving twice stored two identical rows.
+      const draft = draftWithFields(state.mailDraft, state.mailAddress, { to: to ? [to] : [], cc, bcc, subject, body });
       const problems = validateDraft(draft);
       if (problems.length) {
         if (status) status.textContent = problems.join(" ");
         return;
       }
-      void saveDraft(app.draftStore, draft).then(() => {
+      void saveDraft(app.draftStore, draft).then((saved) => {
+        state.mailDraft = saved;
         if (status) status.textContent = "Draft saved locally.";
       }).catch((e) => {
         if (status) status.textContent = friendlyErrorMessage(e, "local storage");
@@ -534,7 +670,9 @@ export async function wirePanel(
       const subject = ($("an-mail-subject") as HTMLInputElement | null)?.value ?? "";
       const body = ($("an-mail-body") as HTMLTextAreaElement | null)?.value ?? "";
       const status = $("an-mail-draft-status");
-      const draft: MailDraft = { ...newDraft(state.mailAddress), to: to ? [to] : [], cc, bcc, subject, body };
+      // Hunt 7 (draftId): same reuse as Save — the send also saves
+      // first, and must save the SAME draft, not a second row.
+      const draft: MailDraft = draftWithFields(state.mailDraft, state.mailAddress, { to: to ? [to] : [], cc, bcc, subject, body });
       const problems = validateDraft(draft);
       if (problems.length) {
         if (status) status.textContent = problems.join(" ");
@@ -544,7 +682,11 @@ export async function wirePanel(
       // sending refuses — so save it first, best-effort, before any
       // refusal path below (the old code claimed the save without
       // doing it).
-      void saveDraft(app.draftStore, draft).catch(() => undefined);
+      void saveDraft(app.draftStore, draft)
+        .then((saved) => {
+          state.mailDraft = saved;
+        })
+        .catch(() => undefined);
       const keypair = state.mailKeypair;
       if (!keypair) return;
       if (!opts.onSendMail) {
@@ -555,6 +697,14 @@ export async function wirePanel(
       void opts
         .onSendMail(draft, keypair)
         .then((result) => {
+          // Hunt 7: a sent draft is resolved — remove its row and
+          // clear the composed draft, so the next compose mints a
+          // fresh id instead of resurrecting the sent one. A refused
+          // send keeps the draft (and its id) for another try.
+          if (result.ok) {
+            state.mailDraft = null;
+            void app.draftStore.remove(draft.draftId).catch(() => undefined);
+          }
           if (status) status.textContent = result.message;
         })
         .catch((e) => {
@@ -582,10 +732,26 @@ export async function wirePanel(
         return;
       }
       try {
-        const vault = app.openVault({ kind: backend, uri: `${backend}:${repo}`, repo, accountId: "" } as never, token || undefined);
+        // Hunt 7: bind the vault to the signed-in account at open
+        // time (guests keep "" as before). usage() reports this
+        // backend, so the pooled view groups the vault under the
+        // account that owns it — the per-account binding the pooled
+        // view enforces.
+        const accountId = opts.getGithubLogin?.() ?? "";
+        const vault = app.openVault({ kind: backend, uri: `${backend}:${repo}`, repo, accountId } as never, token || undefined);
         void vault.open(pass).then(async () => {
           state.vaultLabel = `${backend}:${repo}`;
           state.vault = vault;
+          // Hunt 7: remember the opened vault for the pooled view —
+          // one entry per repo, never a duplicate on re-open.
+          const uri = `${backend}:${repo}`;
+          if (!state.pooledVaults.some((p) => p.backend.uri === uri)) {
+            state.pooledVaults.push({
+              manager: vault,
+              backend: { kind: backend, uri, repo, accountId } as never,
+              accountId,
+            });
+          }
           opts.onVaultOpened?.(vault);
           try {
             state.vaultFiles = await vault.listFolder(null);
@@ -666,7 +832,7 @@ export async function wirePanel(
           : { inputs: [] as never[], skipped: [] as Array<{ hotlink: string; reason: string }> };
         const bundle = packSiteOffline(doc, inputs);
         const blob = new Blob([bundle.bytes as unknown as BlobPart], { type: "application/zip" });
-        download(blob, `${doc.domain ?? "site"}.arknetz`);
+        download(blob, bundleFilename(doc.domain ?? "site"));
         if (status) {
           status.textContent =
             bundleSummary(bundle) +
@@ -751,6 +917,58 @@ export async function wirePanel(
         if (status) status.textContent = `Could not check ${domain} — the registry repos do not exist yet, so availability cannot be checked. Try again once the registry is live.`;
       });
     });
+    // Hunt 7: the sub-delegation screen — add / revoke, owner-only
+    // (sign-in-gated), validated by buildDelegationViewModel and
+    // applied by the pure addDelegation / removeDelegation. The list
+    // refreshes in place so the status line survives.
+    const refreshDelegationList = (): void => {
+      const list = $("an-deleg-list");
+      if (list) list.innerHTML = delegationListHtml(state.delegations, opts.getGithubLogin?.() != null);
+    };
+    const bindRevokeButtons = (): void => {
+      for (const btn of root.querySelectorAll<HTMLButtonElement>("[data-revoke-sub]")) {
+        btn.addEventListener("click", () => {
+          const sub = btn.dataset.revokeSub ?? "";
+          const status = $("an-deleg-status");
+          const { delegations, removed } = removeDelegation(state.delegations, sub);
+          if (!removed) return;
+          state.delegations = delegations;
+          if (status) status.textContent = `"${sub}" is no longer delegated.`;
+          refreshDelegationList();
+          bindRevokeButtons();
+        });
+      }
+    };
+    $("an-deleg-add-btn")?.addEventListener("click", () => {
+      const parent = ($("an-deleg-parent") as HTMLInputElement | null)?.value.trim() ?? "";
+      const sub = ($("an-deleg-sub") as HTMLInputElement | null)?.value.trim() ?? "";
+      const target = ($("an-deleg-target") as HTMLInputElement | null)?.value.trim() ?? "";
+      const status = $("an-deleg-status");
+      if (!parent) {
+        if (status) status.textContent = "Enter the parent domain you own, e.g. computers.edu.";
+        return;
+      }
+      const vm = buildDelegationViewModel(parent, sub, target);
+      if (!vm.canSave) {
+        if (status) status.textContent = vm.message;
+        return;
+      }
+      try {
+        const { delegations, overwrote } = addDelegation(state.delegations, parent, sub, target);
+        state.delegations = delegations;
+        state.delegationParent = parent;
+        if (status) {
+          status.textContent = overwrote
+            ? `"${vm.subdomain}" now points at ${vm.target} (re-pointed from its old target).`
+            : `"${vm.subdomain}" now points at ${vm.target}.`;
+        }
+        refreshDelegationList();
+        bindRevokeButtons();
+      } catch (e) {
+        if (status) status.textContent = friendlyErrorMessage(e, "the delegation");
+      }
+    });
+    bindRevokeButtons();
   }
   if (panelId === "accounts") {
     $("an-tos-accept-btn")?.addEventListener("click", () => {
@@ -788,6 +1006,56 @@ export async function wirePanel(
         status.textContent = "GitHub sign-in is not wired in this shell.";
       }
     });
+    // Hunt 9: Root Registries list — add / remove / reorder / primary.
+    // Each change persists through opts.setRootList (the shell also
+    // re-points the resolver at the new list) and re-renders the panel;
+    // the outcome survives the re-render in state.rootListStatus.
+    const applyRootChange = (
+      fn: (list: RootRegistryList) => { list: RootRegistryList; note: string },
+    ) => {
+      void (async () => {
+        try {
+          if (!opts.setRootList) {
+            state.rootListStatus = "Root Registries are not wired in this shell — nothing was saved.";
+            rerender();
+            return;
+          }
+          const current = opts.getRootList ? await opts.getRootList() : defaultRootList();
+          const { list, note } = fn(current);
+          await opts.setRootList(list);
+          state.rootListStatus = note;
+          rerender();
+        } catch (e) {
+          state.rootListStatus = friendlyErrorMessage(e, "the Root Registries change");
+          rerender();
+        }
+      })();
+    };
+    $("an-root-add-btn")?.addEventListener("click", () => {
+      const repo = (($("an-root-repo-input") as HTMLInputElement | null)?.value ?? "").trim();
+      applyRootChange((list) => {
+        const { list: next, root } = addRoot(list, repo);
+        return { list: next, note: `Added root "${root.repo}" as a secondary registry.` };
+      });
+    });
+    for (const btn of Array.from(root.querySelectorAll<HTMLButtonElement>("[data-root-action]"))) {
+      btn.addEventListener("click", () => {
+        const action = btn.getAttribute("data-root-action") as "primary" | "up" | "down" | "remove" | null;
+        const id = btn.closest<HTMLElement>("[data-root-id]")?.getAttribute("data-root-id");
+        if (!action || !id) return;
+        if (action === "primary") {
+          applyRootChange((list) => {
+            const next = setPrimary(list, id);
+            const chosen = next.roots.find((r) => r.id === id);
+            return { list: next, note: `"${chosen?.repo ?? id}" is now the primary root.` };
+          });
+        } else if (action === "up" || action === "down") {
+          applyRootChange((list) => ({ list: moveRoot(list, id, action), note: `Moved "${id}" ${action}.` }));
+        } else {
+          applyRootChange((list) => removeRoot(list, id));
+        }
+      });
+    }
   }
   if (panelId === "wayback") {
     // Hunt 5 (P1): the Time Machine lookup must go through the Rust

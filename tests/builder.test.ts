@@ -281,3 +281,23 @@ test("renderer: new block types, visibility classes, focal point and decorative 
   assert.match(decorative, /alt=""/);
   assert.match(decorative, /aria-hidden="true"/);
 });
+
+test("hunt 9: autosave failure never shows a raw exception in the status line", async () => {
+  const doc: SiteDocument = { domain: "a.zine", title: "T", blocks: [{ type: "p", text: "hi" }] };
+  // A raw DOMException shape (quota) and a raw network shape must both
+  // come back as plain sentences, never "QuotaExceededError: …".
+  const quota = createFailingRevisionStore("QuotaExceededError: The quota has been exceeded.");
+  const badQuota = await autosaveDraft(quota, "draft:a.zine", doc, 0);
+  assert.equal(badQuota.ok, false);
+  if (!badQuota.ok) {
+    assert.doesNotMatch(badQuota.error, /QuotaExceededError/);
+    assert.match(badQuota.error, /try again|reload/i);
+  }
+  const net = createFailingRevisionStore("TypeError: Failed to fetch");
+  const badNet = await autosaveDraft(net, "draft:a.zine", doc, 0);
+  assert.equal(badNet.ok, false);
+  if (!badNet.ok) {
+    assert.doesNotMatch(badNet.error, /Failed to fetch|TypeError/);
+    assert.match(badNet.error, /try again|connection/i);
+  }
+});

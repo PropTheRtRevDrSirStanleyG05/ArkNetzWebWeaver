@@ -250,3 +250,41 @@ test("shell: fix-pass-2 CSS — slash row wraps, editor status is its own row, c
   assert.match(css, /\.an-editor-bar \.an-url-label\{flex:1 1 320px;min-width:200px\}/);
   assert.match(css, /\.an-editor-bar #html-import-url\{width:100%;min-width:0\}/);
 });
+
+// Hunt 7: the sidebar media file input had no label at all (the
+// "Attach media" heading + note are not a programmatic label), the
+// IA settings heading had no anchor for the Settings panel's jump,
+// the Theme select value was cut off at 360px, and the canvas hero
+// title keeps its h1 look via its own class.
+test("hunt 7: shell — media input labelled, IA heading anchorable, Theme value whole at 360px", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  assert.match(html, /<input id="media-input"[^>]*aria-label="Choose a media file to attach">/);
+  assert.match(html, /<h2 id="ia-settings-heading">Settings — Internet Archive<\/h2>/);
+  // Hunt 7: Role + Theme each take a full editor-bar row at ≤400px, so the
+  // whole preset name shows instead of "Academic / Universit".
+  // Hunt 8: at ≤400px the two selects hide behind a ⚙ toggle button
+  // ("Editor settings", one tap, aria-expanded) — collapsed by
+  // default — and when opened the labels are full-width inline
+  // rows, so the values still show whole. Above 400px the toggle
+  // hides and the collapsed class is inert, so the labels flow as
+  // direct bar items, as before.
+  assert.match(
+    html,
+    /<button id="editor-settings-toggle"[^>]*aria-label="Editor settings"[^>]*aria-expanded="false">⚙<\/button>/,
+  );
+  assert.match(
+    css,
+    /@media \(max-width:400px\)\{[\s\S]*?#editor-settings-toggle\{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px/,
+  );
+  assert.match(
+    css,
+    /\.an-editor-bar\.an-settings-collapsed>label:not\(\.an-url-label\):not\(\.an-file-label\)\{display:none\}/,
+  );
+  assert.match(
+    css,
+    /\.an-editor-bar:not\(\.an-settings-collapsed\)>label:not\(\.an-url-label\):not\(\.an-file-label\)\{display:flex;align-items:center;gap:\.4rem;flex:1 1 100%\}/,
+  );
+  assert.match(css, /@media \(min-width:401px\)\{\s*#editor-settings-toggle\{display:none\}/);
+  assert.match(css, /\.an-ed-hero-title\{font-size:2rem;line-height:1\.2\}/);
+});

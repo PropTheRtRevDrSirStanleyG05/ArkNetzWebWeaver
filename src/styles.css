@@ -56,6 +56,11 @@ button:disabled{color:#4b5563;background:#f3f4f6;opacity:1;cursor:default}
 .an-layout{display:grid;grid-template-columns:260px 1fr;gap:1rem;padding:0 1rem 1rem}
 .an-sidebar{min-width:0}
 .an-sidebar input{max-width:100%}
+/* Hunt 9: the native file control renders ~21px tall — below the
+   44px target every other control meets. A keyboard/pointer target
+   this short is hard to hit; the label-wrapped import inputs are
+   0x0 by design (the label is the target) and are unaffected. */
+#media-input{min-height:44px}
 .an-sidebar h2{font-size:1rem;margin:.75rem 0 .25rem}
 .an-sidebar ul{list-style:none;padding:0;margin:0}
 .an-sidebar li{margin:.25rem 0}
@@ -112,6 +117,10 @@ pre.an-ed-text{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px
 /* --- Panels (B2): full-width strip under the toolbar, not the sidebar. --- */
 .an-panels{padding:.5rem 1rem .75rem;border-bottom:1px solid #e5e7eb;background:#f9fafb}
 .an-panel-nav{display:flex;flex-wrap:wrap;gap:.35rem}
+/* Hunt 9 (coordinator): the shortest nav labels measured 42–43px wide
+   at 1280px ("Mail", "P2P") — 1–2px under the 44px target width.
+   min-width only; heights and the mobile dropdown are untouched. */
+.an-panel-nav button{min-width:44px}
 .an-panel-host{margin-top:.5rem;min-width:0}
 .an-panel-host h2{font-size:16px;margin:0 0 4px}
 .an-panel-host h3{font-size:14px;margin:12px 0 4px}
@@ -163,6 +172,9 @@ pre.an-ed-text{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px
 .an-ed-text{outline:none;padding:.25rem;border-radius:4px}
 .an-ed-text:focus{background:#eff6ff}
 .an-ed-text:empty::before{content:"Empty — click to type";color:#9ca3af}
+/* Hunt 7: the canvas hero title is an h2 now (one h1 per page), but
+   it keeps the h1 look it always had on the canvas. */
+.an-ed-hero-title{font-size:2rem;line-height:1.2}
 .an-ed-field{width:100%;padding:.35rem;border:1px solid #d1d5db;border-radius:6px;margin:.2rem 0}
 /* H1: the block-inserter row wraps at 390px — it used to be
    flex-wrap:nowrap with overflow visible, so the select sat
@@ -282,4 +294,36 @@ pre.an-ed-text{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px
      pairs; tighter paragraph margins on phones help every panel's
      density a little. */
   .an-panel-host p{margin:.5rem 0}
+}
+/* Hunt 7: at ≤400px the Role + Theme selects shared one row at ~154px
+   each, so the Theme value read "Academic / Universit" — cut off by
+   the select's own chevron. Each label took a full row then, so the
+   whole preset name showed ("Academic / University", "Minimalist
+   Portfolio") — but it cost the editor bar an extra row at 360px
+   (619px → 690px).
+   Hunt 8: at ≤400px Role + Theme hide behind a ⚙ toggle button
+   ("Editor settings", one tap, aria-expanded; the labels are direct
+   bar children again, so no wrapper is involved). Collapsed by
+   default the bar is one 44px toggle on the first row — it fits
+   beside "← Back to view" + "Visual builder" — instead of two
+   66px label rows. When opened, the labels are full-width inline
+   rows (44px each, select ~265px at 360px, so the values still
+   show whole). Tighter gaps/padding at ≤400px too. The bar at
+   360px goes 690px → ~535px closed, ~625px open. Above 400px the
+   toggle hides and the collapsed class is inert, so the 412px and
+   desktop layouts are exactly the hunt-7 ones.
+   (A <details> wrapper was tried first and reverted: Chrome hides a
+   closed details' children with an internal content-visibility
+   mechanism no author rule can override, so display:contents could
+   not keep the labels visible above 400px, and the labels laid out
+   as full-width blocks at 412px instead of sharing a row.) */
+@media (max-width:400px){
+  .an-editor-bar{gap:.25rem;padding:.3rem}
+  #editor-settings-toggle{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;padding:.35rem .6rem;flex-shrink:0}
+  .an-editor-bar.an-settings-collapsed>label:not(.an-url-label):not(.an-file-label){display:none}
+  .an-editor-bar:not(.an-settings-collapsed)>label:not(.an-url-label):not(.an-file-label){display:flex;align-items:center;gap:.4rem;flex:1 1 100%}
+  .an-editor-bar:not(.an-settings-collapsed)>label:not(.an-url-label):not(.an-file-label) select{flex:1 1 auto;min-width:0;width:auto}
+}
+@media (min-width:401px){
+  #editor-settings-toggle{display:none}
 }

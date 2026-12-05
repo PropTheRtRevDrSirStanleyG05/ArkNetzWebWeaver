@@ -105,6 +105,11 @@ export class GroupCall {
   /** When the mixer (self) first fell below the health minimums. */
   private degradedSince: number | null = null;
   private joined = false;
+  /** A mixer-elect for a peer whose group-join has not arrived yet
+   *  (hunt 9): the election is remembered, not dropped, and applied
+   *  when that peer joins — a late joiner otherwise sits in mesh
+   *  while the rest of the group is mixer-routed. */
+  private pendingMixerPeerId: string | null = null;
 
   constructor(options: GroupCallOptions) {
     this.groupId = options.groupId;
@@ -205,6 +210,7 @@ export class GroupCall {
   leave(): void {
     if (!this.joined) return;
     this.joined = false;
+    this.pendingMixerPeerId = null;
     if (this.isMixer) {
       this.send({ t: "mixer-lost", groupId: this.groupId, mixerPeerId: this.selfPeerId, reason: "mixer left" });
     }
@@ -244,6 +250,12 @@ export class GroupCall {
     });
     if (!existing) this.onEvent({ type: "participant-joined", peerId });
     this.updateMode();
+    // Hunt 9: a mixer-elect remembered from before this peer's join
+    // now applies — the late joiner learns the mixer.
+    if (this.pendingMixerPeerId === peerId) {
+      this.pendingMixerPeerId = null;
+      this.acceptMixerRole(peerId);
+    }
   }
 
   /** Remove a participant (group-leave or drop). If it was the
@@ -379,8 +391,10 @@ export class GroupCall {
   }
 
   /** This peer was elected mixer (by mixer-elect, or by winning
-   *  the local election as coordinator). */
+   *  the local election as coordinator). Installing a mixer clears
+   *  any remembered election — it is no longer pending. */
   acceptMixerRole(mixerPeerId: string): void {
+    this.pendingMixerPeerId = null;
     if (this._mixerPeerId === mixerPeerId && this._mode === "mixer") return;
     const changed = this._mixerPeerId !== mixerPeerId;
     if (changed) this.clearForwarding();
@@ -510,7 +524,13 @@ export class GroupCall {
         return;
       }
       case "mixer-elect": {
-        if (!this.participants.has(message.mixerPeerId)) return;
+        if (!this.participants.has(message.mixerPeerId)) {
+          // Hunt 9: the election arrived before this peer's
+          // group-join (reordered delivery). Remember it instead of
+          // dropping it — addParticipant applies it on the join.
+          this.pendingMixerPeerId = message.mixerPeerId;
+          return;
+        }
         this.acceptMixerRole(message.mixerPeerId);
         return;
       }
@@ -520,6 +540,10 @@ export class GroupCall {
         return;
       }
       case "mixer-lost": {
+        // Hunt 9: a lost mixer also cancels a remembered election
+        // for the same peer — it must not be installed if it joins
+        // after leaving.
+        if (message.mixerPeerId === this.pendingMixerPeerId) this.pendingMixerPeerId = null;
         if (this._mixerPeerId !== message.mixerPeerId) return;
         this._mixerPeerId = null;
         this.clearForwarding();

@@ -166,6 +166,32 @@ test("pollDeviceToken stops at the deadline instead of polling past expiry", asy
   );
 });
 
+// Hunt 7 (poll retry re-read): a network failure on one attempt ends
+// the sign-in with a friendly couldn't-reach-GitHub message — it
+// does NOT silently retry, so a dead connection never spins the poll
+// until the code expires. One fetch attempt, no sleep, no token.
+test("pollDeviceToken ends sign-in on a network failure instead of retrying silently", async () => {
+  let attempts = 0;
+  const failingFetch = (async () => {
+    attempts++;
+    throw new Error("Failed to fetch");
+  }) as unknown as typeof fetch;
+  const slept: number[] = [];
+  await assert.rejects(
+    () =>
+      pollDeviceToken("dev-123", {
+        fetchFn: failingFetch,
+        sleepFn: async (ms) => {
+          slept.push(ms);
+        },
+        deadlineMs: Date.now() + 60_000,
+      }),
+    /Couldn't reach GitHub/,
+  );
+  assert.equal(attempts, 1, "exactly one poll attempt before giving up");
+  assert.deepEqual(slept, [], "no retry sleep after a network failure");
+});
+
 test("completeDeviceSignIn reads the token owner's login (mock user lookup)", async () => {
   const got = await completeDeviceSignIn("gho_token123", {
     fetchUser: async () => ({ login: "PropTheRtRevDrSirStanleyG05", avatarUrl: null }),

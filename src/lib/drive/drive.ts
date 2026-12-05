@@ -26,6 +26,7 @@ import {
 } from "./crypto.js";
 import type { Argon2idParams, VaultKdf } from "./crypto.js";
 import { chunksNeedingUpload, encryptChunk, packStoredChunk, reassembleChunks, splitBytes } from "./chunks.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 import type { VaultBackendClient } from "./backends.js";
 import type {
   DeleteConfirmation,
@@ -584,6 +585,11 @@ export class VaultManager {
     for (const dropped of files) {
       const path = normalizeDroppedPath(dropped.path);
       const reportError = (message: string): DroppedUploadResult => {
+        // Hunt 8: this error is rendered verbatim in the panel's
+        // progress list, and the catch site below passes the raw
+        // exception text (e.g. "Failed to fetch"). Route it through
+        // the shared helper; the plain-English skips pass through.
+        const friendly = friendlyErrorMessage(message, "the upload");
         onProgress?.({
           fileName: splitDroppedPath(path).name || path,
           relativePath: path,
@@ -593,9 +599,9 @@ export class VaultManager {
           chunksDone: 0,
           chunksTotal: 0,
           chunksDeduped: 0,
-          error: message,
+          error: friendly,
         });
-        return { path, file: null, chunksUploaded: 0, chunksDeduped: 0, error: message };
+        return { path, file: null, chunksUploaded: 0, chunksDeduped: 0, error: friendly };
       };
       if (!path) {
         results.push(reportError("dropped entry has no name — skipped"));

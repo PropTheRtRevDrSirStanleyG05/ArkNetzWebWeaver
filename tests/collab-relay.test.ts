@@ -48,6 +48,32 @@ test("relay: no token means no network call at all", async () => {
   assert.equal(fake.calls.length, 0, "refused before any fetch");
 });
 
+// Hunt 8: a network failure inside the relay used to throw "collab
+// relay unreachable: TypeError: Failed to fetch", and the editor's join
+// catch shows the message verbatim in the status line. The throw is now
+// the shared helper's sentence — no raw exception text.
+test("relay: a failed fetch throws friendly copy, never the raw exception", async () => {
+  const throwingFetch = (async () => {
+    throw new TypeError("Failed to fetch");
+  }) as unknown as typeof fetch;
+  const relay = new CollabRelay({
+    owner: OWNER,
+    repo: REPO,
+    domain: DOMAIN,
+    token: "tok-alice",
+    fetchFn: throwingFetch,
+  });
+  await assert.rejects(
+    () => relay.ensureBranch(),
+    (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      assert.doesNotMatch(message, /TypeError|Failed to fetch|relay unreachable/);
+      assert.match(message, /Couldn't reach the collab relay/);
+      return true;
+    },
+  );
+});
+
 test("relay round-trip: ensure branch, write own state, list + read it back, delete, drop branch", async () => {
   const fake = new FakeGitHub();
   const relay = relayFor(fake);

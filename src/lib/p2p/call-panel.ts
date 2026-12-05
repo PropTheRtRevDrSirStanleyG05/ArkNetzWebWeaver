@@ -120,6 +120,19 @@ export const CALLS_GROUP_NO_MEDIA_COPY =
 export const CALLS_RECORDING_NOTE =
   "Recording is local only — it never leaves this device — and it needs everyone's consent. Silence is never consent: recording stays off until every participant has consented.";
 
+/** Hunt 9: plain-words copy for the reasons a call can end before
+ *  connecting. The session's fail reason is a code ("busy",
+ *  "declined", "no-answer"); without this map the Calls panel showed
+ *  the code inside "Call failed: …". Returns null for reasons this
+ *  map does not own — the caller routes those through the shared
+ *  friendly-error helper instead. */
+export function callFailureCopy(reason: string): string | null {
+  if (reason === "busy") return "The other side is already on a call — try again later.";
+  if (reason === "declined") return "The other side declined the call.";
+  if (reason === "no-answer" || reason === "no answer") return "No answer — the other side didn't pick up.";
+  return null;
+}
+
 export interface CallPeerRow {
   peerId: string;
   address: string;
@@ -517,9 +530,10 @@ export class MediaCallController {
       this.lastError =
         reason === CALL_NO_RELAY_REASON
           ? CALL_NO_RELAY_NOTE
-          : e instanceof Error
-            ? e.message
-            : "The call failed.";
+          : // Hunt 9: decline/busy/no-answer are reason codes — say so
+            // in plain words instead of "Call failed: busy.". Anything
+            // else still goes through the shared helper (hunt 8).
+            (callFailureCopy(reason) ?? friendlyErrorMessage(e, "the call"));
       if (this.activeSession === session) this.activeSession = null;
       this.emit();
       return false;
@@ -669,10 +683,18 @@ export class MediaCallController {
             this.remoteVideoTrack = null;
             this.remoteRecording = false;
             if (event.state === "failed" && event.reason) {
+              // Hunt 8: the reason reaches the status line, so a raw
+              // exception shape must never land here verbatim — map the
+              // known codes, and route anything else through the shared
+              // friendly-error helper (it passes plain copy through).
+              // Hunt 9: decline/busy/no-answer get the same plain-words
+              // map as the startCall catch.
               this.lastError =
                 event.reason === CALL_NO_RELAY_REASON
                   ? CALL_NO_RELAY_NOTE
-                  : `The call failed (${event.reason}).`;
+                  : event.reason === "media-unavailable"
+                    ? "Could not access the microphone/camera on this device."
+                    : (callFailureCopy(event.reason) ?? friendlyErrorMessage(event.reason, "the call"));
             }
           }
           if (session === this.incomingSession) this.incomingSession = null;

@@ -122,6 +122,23 @@ test("collectMediaForBundle: network failure and oversize files are skipped, nev
   assert.match(skipped[1]!.reason, /over the 10 MB per-file offline limit/);
 });
 
+test("hunt 7: a network failure's skip reason is friendly, never the raw exception text", async () => {
+  const cache = new MediaCache(createMemoryMediaCacheStore());
+  const failing: MediaFetchBytesFn = async () => {
+    throw new Error("Failed to fetch");
+  };
+  const { inputs, skipped } = await collectMediaForBundle(docWithMedia(), cache, failing);
+  assert.equal(inputs.length, 0);
+  assert.equal(skipped.length, 2);
+  for (const s of skipped) {
+    // The reason reaches the Offline panel status line, so the sweep-B
+    // rule applies: no bare "Failed to fetch" in user-visible copy.
+    assert.match(s.reason, /Could not download/);
+    assert.match(s.reason, /Couldn't reach this media/);
+    assert.doesNotMatch(s.reason, /Failed to fetch/);
+  }
+});
+
 test("collectMediaForBundle: with no fetchFn, uncached media is reported as not downloaded yet", async () => {
   const cache = new MediaCache(createMemoryMediaCacheStore());
   const { inputs, skipped } = await collectMediaForBundle(docWithMedia(), cache);

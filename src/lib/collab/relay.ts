@@ -28,6 +28,7 @@
 // (see publish.ts) and still refuses on a stale SHA.
 
 import { GITHUB_API_BASE } from "../config.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 import { COLLAB_STATE_VERSION, parseCollabStateFile } from "./types.js";
 import type { CollabStateFile } from "./types.js";
 import { siteRepoName } from "../publish.js";
@@ -145,7 +146,11 @@ export class CollabRelay {
         body: body === undefined ? undefined : JSON.stringify(body),
       });
     } catch (err) {
-      throw new Error(`collab relay unreachable: ${err instanceof Error ? err.message : String(err)}`);
+      // Hunt 8: this used to embed the raw exception ("collab relay
+      // unreachable: TypeError: Failed to fetch") and the editor's join
+      // catch shows the message verbatim in the status line. Route it
+      // through the shared helper; the sentence names the relay.
+      throw new Error(friendlyErrorMessage(err, "the collab relay"));
     }
     return res;
   }

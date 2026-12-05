@@ -6,6 +6,7 @@
 // IndexedDB (via a small store built in main.ts).
 
 import type { Revision, SiteDocument } from "./types.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 
 export interface RevisionStore {
   get(key: string): Promise<string | undefined>;
@@ -110,10 +111,12 @@ export async function autosaveDraft(
     await store.put(key, JSON.stringify({ savedAt: Date.now(), document: doc }));
     return { ok: true, savedAt: Date.now() };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    // Hunt 9: this error reaches the editor status line verbatim
+    // (editor-ui autosaveNow), so a raw IndexedDB/DOM exception
+    // ("QuotaExceededError: …") must become a plain sentence here.
     return {
       ok: false,
-      error: `Autosave failed: ${message}`,
+      error: `Autosave failed: ${friendlyErrorMessage(err, "local storage")}`,
       retryInMs: Math.min(1000 * 2 ** attempt, 30000),
     };
   }

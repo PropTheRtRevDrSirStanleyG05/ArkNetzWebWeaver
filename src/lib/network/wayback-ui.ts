@@ -20,6 +20,7 @@
 import { listSnapshots, savePageNowUrl, type WaybackSnapshot } from "./wayback.js";
 import { timeMachineView, type TimeMachineView } from "./backends-ui.js";
 import type { NetworkFetch } from "./backends.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 
 export const WAYBACK_LOOKUP_BUTTON_ID = "an-wayback-btn";
 export const WAYBACK_SAVE_BUTTON_ID = "an-wayback-save-btn";
@@ -88,7 +89,12 @@ export function waybackLookupErrorMessage(err: unknown): string {
   ) {
     return WAYBACK_UNREACHABLE_MESSAGE;
   }
-  return msg;
+  // Hunt 8: anything else used to pass through verbatim — including raw
+  // exception shapes (e.g. the SyntaxError listSnapshots throws when
+  // archive.org answers HTTP 200 with an HTML block page instead of
+  // CDX JSON). Plain-English copy still passes through unchanged; raw
+  // shapes become a retry sentence via the shared helper.
+  return friendlyErrorMessage(err, "archive.org");
 }
 
 /**

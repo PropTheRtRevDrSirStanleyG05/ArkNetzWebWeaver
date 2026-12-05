@@ -24,6 +24,8 @@
 // GitHub or IA, and never creates issues itself: it only BUILDS the
 // ping body; the caller (which owns the GitHub write path) submits it.
 
+import { friendlyErrorMessage } from "../friendly-error.js";
+
 export type FetchFn = (
   url: string,
   init?: { headers?: Record<string, string> },
@@ -228,7 +230,11 @@ export async function fetchIaPlayCount(
   try {
     res = await fetchFn(url, { headers: { "User-Agent": "ArkNetzWebWeaver/1.0" } });
   } catch (err) {
-    return { plays: null, skipped: false, reason: `IA metadata fetch failed: ${err instanceof Error ? err.message : String(err)}` };
+    // Hunt 8: the reason is user-facing copy (the caller shows it when
+    // the count is missing) — it used to embed the raw exception text
+    // ("IA metadata fetch failed: TypeError: Failed to fetch"). Route it
+    // through the shared helper; plain copy passes through unchanged.
+    return { plays: null, skipped: false, reason: friendlyErrorMessage(err, "archive.org") };
   }
   if (res.status !== 200) {
     return { plays: null, skipped: false, reason: `archive.org returned HTTP ${res.status} for item "${itemId}"` };

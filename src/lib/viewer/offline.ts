@@ -32,6 +32,14 @@ export const BUNDLE_VERSION = 1;
 export const BUNDLE_MANIFEST_PATH = "arknetz-manifest.json";
 export const BUNDLE_SITE_PATH = "site.json";
 export const BUNDLE_EXTENSION = ".arknetz";
+
+/** Bundle filename for a domain. Hunt 7: the demo site's domain is
+ *  already `welcome.arknetz`, so a blind `${domain}.arknetz` saved it
+ *  as `welcome.arknetz.arknetz` — append the extension only when it
+ *  is not already there. */
+export function bundleFilename(domain: string): string {
+  return domain.endsWith(BUNDLE_EXTENSION) ? domain : `${domain}${BUNDLE_EXTENSION}`;
+}
 /** Media embedded in a bundle is referenced with this scheme so the
  *  shared renderer accepts it (arknetz: passes isSafeUrl). */
 export const BUNDLE_MEDIA_SCHEME = "arknetz://offline";
@@ -363,7 +371,7 @@ export function packSiteOffline(doc: SiteDocument, media: OfflineMediaInput[]): 
   const bytes = buildZip(allEntries);
   const cachedCount = manifestMedia.filter((m) => m.status === "cached").length;
   return {
-    filename: `${doc.domain}${BUNDLE_EXTENSION}`,
+    filename: bundleFilename(doc.domain),
     bytes,
     manifest,
     cachedCount,
@@ -510,5 +518,12 @@ export function bundleSummary(bundle: PackedBundle | OpenedBundle): string {
   const cached = manifest.media.filter((m) => m.status === "cached").length;
   const missing = manifest.media.length - cached;
   const bytes = "totalBytes" in bundle ? bundle.totalBytes : 0;
-  return `${manifest.title} (${manifest.domain}) — ${manifest.media.length} media file${manifest.media.length === 1 ? "" : "s"}, ${cached} saved offline${missing > 0 ? `, ${missing} not included (needs internet)` : ""}${bytes ? `, ${(bytes / 1024).toFixed(1)} KB total` : ""}.`;
+  const size = bytes ? `, ${(bytes / 1024).toFixed(1)} KB total` : "";
+  // Hunt 8: with no media the old copy read "0 media files, 0 saved
+  // offline" — as if the save had failed, when the site itself was
+  // saved. Name the site save when there is no media to count.
+  if (manifest.media.length === 0) {
+    return `${manifest.title} (${manifest.domain}) — site saved offline${size}.`;
+  }
+  return `${manifest.title} (${manifest.domain}) — ${manifest.media.length} media file${manifest.media.length === 1 ? "" : "s"}, ${cached} saved offline${missing > 0 ? `, ${missing} not included (needs internet)` : ""}${size}.`;
 }

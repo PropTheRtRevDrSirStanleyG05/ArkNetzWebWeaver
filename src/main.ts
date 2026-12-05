@@ -59,6 +59,16 @@ import type { VaultManager } from "./lib/drive/drive.js";
 import { installDeepLinkListener, isOAuthCallbackUrl } from "./lib/deep-link.js";
 import { scrollBelowTopbar } from "./lib/scroll.js";
 import { mountPanels } from "./lib/panels.js";
+import {
+  createIndexedDBRootListStore,
+  createMemoryRootListStore,
+  defaultRootList,
+  loadRootList,
+  type RootListStore,
+  type RootRegistryList,
+} from "./lib/roots.js";
+import { renderResolutionNoteHtml } from "./lib/network/roots-ui.js";
+import { waybackFetch } from "./lib/network/wayback.js";
 import { initTopMenu } from "./lib/topmenu.js";
 import {
   MediaCache,
@@ -93,7 +103,18 @@ const fetcher = new CachedFetcher(
     };
   },
 );
-const resolver = new RegistryResolver(fetcher);
+/** Hunt 9: the stored Root Registries list, loaded at init (default
+ *  single root until then). The resolver reads it live through the
+ *  provider below, so a Settings change re-points resolution without
+ *  a restart. */
+let rootList: RootRegistryList = defaultRootList();
+const resolver = new RegistryResolver(fetcher, {
+  roots: () => rootList.roots,
+  // Hunt 9 step 4: the Wayback tail's CDX lookups go through the
+  // Tauri-aware waybackFetch — web.archive.org sends no CORS headers,
+  // so a plain window.fetch is blocked in the WebView.
+  waybackFetch,
+});
 const tabs = new TabManager(createMemoryShellStore());
 const bookmarks = new BookmarkManager(createMemoryShellStore());
 const iaQueue = new IaUploadQueue(2, 120);
@@ -335,7 +356,24 @@ async function renderCurrent(): Promise<void> {
     } catch {
       peerSite = null;
     }
-    const site = peerSite ?? (await resolver.loadSite(parsed.value));
+    // Hunt 9: loadSiteDetailed carries the resolution story (which root
+    // answered, attempts, conflicts) for the reader's attribution +
+    // diagnostics. The detailed path consults all roots even after the
+    // winner, so a domain claimed in two roots shows a notice naming
+    // both roots; the plain loadSite() fast path stays for callers that
+    // only need the entry. A peer-served site keeps its own path above.
+    let resolutionNote = "";
+    let site: SiteDocument;
+    if (peerSite) {
+      site = peerSite;
+    } else {
+      const loaded = await resolver.loadSiteDetailed(parsed.value);
+      site = loaded.site;
+      resolutionNote = renderResolutionNoteHtml(
+        loaded,
+        rootList.roots[0]?.id ?? "stanbeyond-main",
+      );
+    }
     const page = sitePageForPath(site, parsed.path);
     currentDoc = cloneDoc(page);
     // Hunt 6: warm the media cache for this site (see the demo path).
@@ -350,7 +388,7 @@ async function renderCurrent(): Promise<void> {
     } catch {
       currentSiteOwner = null;
     }
-    reader.innerHTML = renderSiteWithSaveBridge(page);
+    reader.innerHTML = resolutionNote + renderSiteWithSaveBridge(page);
   } catch (err) {
     currentSiteOwner = null;
     reader.innerHTML = `<h1>Could not load ${parsed.value}</h1><p>${friendlyErrorMessage(err, "that site")}</p><p class="an-note">The central registry repos do not exist yet (licence decision pending). Until they do, only the demo site resolves — check the address and try again, or open the demo site from the address bar.</p>`;
@@ -611,6 +649,7 @@ function startRedirectSignIn(): void {
   const showStatus = (msg: string): void => {
     status.textContent = msg;
     status.hidden = false;
+    mirrorPanelSignInStatus(msg);
   };
   try {
     const state = randomState();
@@ -625,6 +664,16 @@ function startRedirectSignIn(): void {
   } catch (err) {
     showStatus(friendlySignInError(err instanceof Error ? err.message : String(err)));
   }
+}
+
+/** Mirror a sign-in outcome into the Accounts panel's own status line
+ *  when it is showing (hunt 8): the panel sets "Opening GitHub
+ *  sign-in…" and never updates it, while the outcome landed only in
+ *  the top-of-page strip — which scrolls out of view when the user is
+ *  deep in the panel. A no-op when the panel is not showing. */
+function mirrorPanelSignInStatus(msg: string): void {
+  const panelStatus = document.getElementById("an-github-signin-status");
+  if (panelStatus) panelStatus.textContent = msg;
 }
 
 /** Set to true by the Cancel button while a device-flow poll is
@@ -647,6 +696,7 @@ async function startGitHubSignIn(): Promise<void> {
   const showStatus = (msg: string): void => {
     status.textContent = msg;
     status.hidden = false;
+    mirrorPanelSignInStatus(msg);
   };
   // A fresh attempt clears any previous device-code UI.
   status.replaceChildren();
@@ -700,6 +750,10 @@ async function startGitHubSignIn(): Promise<void> {
   };
   status.append(intro, codeEl, at, openBtn, document.createTextNode(" "), cancelBtn);
   status.hidden = false;
+  // Hunt 8: the code lives in the strip, which can be scrolled out of
+  // view — mirror the code + next step into the Accounts panel status
+  // line (the Open/Cancel buttons stay in the strip).
+  mirrorPanelSignInStatus(`Enter code ${code.userCode} at github.com/device — approve it there and this page finishes signing you in by itself.`);
   // Offer the browser immediately as well as on button press — the
   // user asked to sign in, so opening the page is the expected step.
   void openExternalUrl(code.verificationUri);
@@ -752,6 +806,7 @@ async function completeGitHubSignIn(callbackUrl: string): Promise<void> {
   const showStatus = (msg: string): void => {
     status.textContent = msg;
     status.hidden = false;
+    mirrorPanelSignInStatus(msg);
   };
   showStatus("GitHub sign-in: completing…");
   try {
@@ -1014,10 +1069,40 @@ async function init(): Promise<void> {
   // search, comments, streaming, offline, stats, domains, moderation,
   // accounts, wayback, backends) and say plainly where a network/account
   // does not exist yet.
+  // Hunt 9: Root Registries list — load the stored list (migrating the
+  // legacy single-root setting on first launch) before the panels
+  // mount, so the Accounts panel renders the stored roots on the
+  // first paint. The resolver reads rootList live (see above), so
+  // setRootList re-points resolution at once.
+  let rootListStore: RootListStore;
+  try {
+    rootListStore =
+      typeof indexedDB !== "undefined"
+        ? createIndexedDBRootListStore()
+        : createMemoryRootListStore();
+  } catch {
+    rootListStore = createMemoryRootListStore();
+  }
+  try {
+    const loaded = await loadRootList(rootListStore);
+    rootList = loaded.list;
+    // Design §5.1: the migration is logged.
+    console.info(`[roots] ${loaded.note}`);
+  } catch (err) {
+    console.info(
+      `[roots] could not load the stored Root Registries list (${err instanceof Error ? err.message : String(err)}) — using the default single root.`,
+    );
+    rootList = defaultRootList();
+  }
   const panels = mountPanels(appInstance, $("panel-nav"), $("panel-host"), {
     getCurrentDoc: () => currentDoc,
     getGithubLogin: () => githubLogin,
     getGithubToken: () => githubToken,
+    getRootList: async () => rootList,
+    setRootList: async (next) => {
+      await rootListStore.save(next);
+      rootList = next;
+    },
     onSendMail: (draft, keypair) => sendProtocolMail(draft, keypair),
     onMailKeypair: (keypair, address) => {
       mailKeypair = keypair;

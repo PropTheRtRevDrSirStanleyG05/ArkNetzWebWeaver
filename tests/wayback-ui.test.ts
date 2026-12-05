@@ -115,6 +115,21 @@ test("wayback-ui: already-plain errors (arknetz:// validation) pass through", ()
   assert.match(msg, /archives public https:\/\/ URLs only/);
 });
 
+// Hunt 8: a raw exception shape (the SyntaxError listSnapshots throws
+// when archive.org answers HTTP 200 with an HTML block page instead of
+// CDX JSON) used to reach the results area verbatim. It now becomes a
+// retry sentence with no exception text.
+test("wayback-ui: raw exception shapes become a retry sentence, never the raw text", () => {
+  const msg = waybackLookupErrorMessage(
+    new SyntaxError("Unexpected token '<', \"<html>...\" is not valid JSON"),
+  );
+  assert.doesNotMatch(msg, /Unexpected token|SyntaxError|<html>/);
+  assert.match(msg, /try again/);
+  const typed = waybackLookupErrorMessage(new TypeError("Cannot read properties of undefined (reading 'length')"));
+  assert.doesNotMatch(typed, /TypeError|Cannot read propert/);
+  assert.match(typed, /try again/);
+});
+
 // --- Async lookup -----------------------------------------------------------
 
 test("wayback-ui: runWaybackLookup parses real CDX array rows into results", async () => {

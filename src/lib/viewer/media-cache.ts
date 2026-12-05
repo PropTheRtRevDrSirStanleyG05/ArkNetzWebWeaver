@@ -27,6 +27,7 @@
 //   The memory store is the fallback (and the test double).
 
 import { collectMediaRefs, type OfflineMediaInput } from "./offline.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 import type { SiteDocument } from "../types.js";
 
 /** A single media file is never cached when it is over this size. */
@@ -210,9 +211,13 @@ export async function collectMediaForBundle(
     try {
       fetched = await fetchMediaBytes(hotlink, fetchFn);
     } catch (err) {
+      // Hunt 7: the raw thrown message must never reach the status
+      // line (sweep-B rule) — a bare "Failed to fetch" used to land
+      // here verbatim inside the parentheses. The friendly form names
+      // the same failure in plain words.
       skipped.push({
         hotlink,
-        reason: `Could not download this media (${err instanceof Error ? err.message : String(err)}) — open the site online and save it again.`,
+        reason: `Could not download this media (${friendlyErrorMessage(err, "this media")}) — open the site online and save it again.`,
       });
       continue;
     }

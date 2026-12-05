@@ -406,3 +406,15 @@ test("importHtmlFromUrl: injected fetch is used, never the network", async () =>
   assert.equal(throwing.imported, 0);
   assert.match(throwing.notes.join(" "), /network down/);
 });
+
+test("hunt 9: a fetch failure note is friendly, never the raw exception text", async () => {
+  const throwing = await importHtmlFromUrl("https://example.com/post", {
+    domain: "fetched.zine",
+    fetchFn: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  assert.equal(throwing.imported, 0);
+  assert.doesNotMatch(throwing.notes.join(" "), /Failed to fetch|TypeError/);
+  assert.match(throwing.notes.join(" "), /Couldn't reach|check your connection/i);
+});

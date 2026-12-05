@@ -3,7 +3,9 @@
 // two peers editing different blocks never interfere; two peers
 // editing the SAME block resolve by (updatedAt, author) — the newer
 // version wins, the losing version is recorded in a ConflictNote,
-// never silently dropped. Ordering of concurrent inserts at the same
+// never silently dropped. A tie on (updatedAt, author) with different
+// content breaks on the lexicographically greater block JSON, so the
+// order is total and two peers always converge (hunt 9). Ordering of concurrent inserts at the same
 // index is deterministic (placement keys), so two peers that exchange
 // the same snapshots converge to the same block order. Deletes are
 // tombstones: absence from a peer's block list is never a delete on
@@ -177,6 +179,42 @@ function upsertRemoteBlock(
     st.blocks[localIdx] = cloneBlock(block);
     st.versions.set(id, { ...version });
     st.changed = true;
+  } else if (cmp === 0) {
+    // Hunt 9: same (updatedAt, author), different content — neither
+    // version is newer, so (updatedAt, author) alone is not a total
+    // order and two peers would each keep their own edit. Break the
+    // tie on content: the lexicographically greater JSON wins. Every
+    // peer applies the same rule (and applyBlockOps funnels through
+    // here too), so both sides converge. The loser is still recorded
+    // when both sides changed since the last sync.
+    const remoteJson = JSON.stringify(block);
+    const localJson = JSON.stringify(localBlock);
+    if (remoteJson > localJson) {
+      if (bothChangedSinceSync) {
+        st.conflicts.push({
+          blockId: id,
+          keptAuthor: version.author,
+          keptUpdatedAt: version.updatedAt,
+          lostAuthor: localVersion.author,
+          lostUpdatedAt: localVersion.updatedAt,
+          lostText: blockText(localBlock),
+          at: st.now,
+        });
+      }
+      st.blocks[localIdx] = cloneBlock(block);
+      st.versions.set(id, { ...version });
+      st.changed = true;
+    } else if (bothChangedSinceSync) {
+      st.conflicts.push({
+        blockId: id,
+        keptAuthor: localVersion.author,
+        keptUpdatedAt: localVersion.updatedAt,
+        lostAuthor: version.author,
+        lostUpdatedAt: version.updatedAt,
+        lostText: blockText(block),
+        at: st.now,
+      });
+    }
   } else {
     // Local is newer (or a tie the local author wins): keep local.
     // A remote edit that also post-dates the last sync is still a

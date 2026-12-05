@@ -9,6 +9,7 @@ import {
   CONTACTS_SHARD_COUNT,
   DEFAULT_ROOT_REPO,
   MASTER_GITHUB_USER,
+  PROTOCOL_VERSION,
   RAW_GITHUB_BASE,
   REGISTRY_SHARD_COUNT,
   contactsShardRepo,
@@ -16,6 +17,13 @@ import {
   registryShardRepo,
 } from "./config.js";
 import { assertRawReadUrl, CachedFetcher } from "./cache.js";
+import { DEFAULT_ROOT_ID, defaultRootRegistry, type RootRegistry } from "./roots.js";
+import type { NetworkFetch } from "./network/backends.js";
+import {
+  latestSnapshot,
+  listSnapshots,
+  snapshotDisplayDate,
+} from "./network/wayback.js";
 import { decompressJson } from "./zstd.js";
 import type { ProtocolManifest, RegistryEntry, SiteDocument } from "./types.js";
 import {
@@ -42,6 +50,29 @@ export async function registryShardUrl(domain: string): Promise<string> {
   const shard = await shardForDomain(domain);
   const repo = registryShardRepo(shard);
   return `${RAW_GITHUB_BASE}/${MASTER_GITHUB_USER}/${repo}/main/registry.json`;
+}
+
+/** The shard URL for a domain under one root's manifest: the manifest
+ *  names the shard repos and the master account that owns them, so a
+ *  peer root's shards live under the peer's account, not the main
+ *  account's. For the primary's default manifest this is byte-identical
+ *  to registryShardUrl(). */
+export async function registryShardUrlForRoot(
+  manifest: ProtocolManifest,
+  domain: string,
+): Promise<string> {
+  const shard = await shardForDomain(domain);
+  const repo = manifest.registryShards[parseInt(shard, 16)];
+  if (!repo) throw new Error(`manifest lists no shard for domain ${domain}`);
+  return `${RAW_GITHUB_BASE}/${manifest.masterGithubUser}/${repo}/main/registry.json`;
+}
+
+/** The Zstd form of a per-root shard URL. */
+export async function registryShardZstUrlForRoot(
+  manifest: ProtocolManifest,
+  domain: string,
+): Promise<string> {
+  return (await registryShardUrlForRoot(manifest, domain)).replace(/\.json$/, ".json.zst");
 }
 
 /** The Zstd form of a shard: registry.json.zst. Readers try this
@@ -147,6 +178,16 @@ export function parseManifest(raw: unknown): ProtocolManifest {
   if (!Array.isArray(m.contactsShards) || m.contactsShards.length !== CONTACTS_SHARD_COUNT) {
     throw new Error(`manifest must list ${CONTACTS_SHARD_COUNT} contacts shards`);
   }
+  // rootId (hunt 9, multi-root peering): optional — old manifests omit
+  // it and are accepted as the primary only. When present it must be a
+  // string, so a malformed manifest fails loudly at parse time.
+  let rootId: string | undefined;
+  if (m.rootId !== undefined) {
+    if (typeof m.rootId !== "string" || m.rootId.length === 0) {
+      throw new Error("manifest has an invalid rootId field — it must be a non-empty string");
+    }
+    rootId = m.rootId;
+  }
   // directoryCategories (fix round 3, item 4): optional — an old
   // manifest without the field falls back to the documented default
   // in search. When present it must be a non-empty array of valid
@@ -176,7 +217,20 @@ export function parseManifest(raw: unknown): ProtocolManifest {
     contactsShards: m.contactsShards as string[],
     mirrors: Array.isArray(m.mirrors) ? (m.mirrors as string[]) : undefined,
     directoryCategories,
+    ...(rootId !== undefined ? { rootId } : {}),
   };
+}
+
+/** Numeric dotted-version compare: <0 when a < b, 0 when equal, >0
+ *  when a > b. "0.1.0" vs "0.2.0" → -1; "0.1" vs "0.1.0" → 0. */
+export function compareProtocolVersions(a: string, b: string): number {
+  const pa = a.split(".").map((x) => Number(x) || 0);
+  const pb = b.split(".").map((x) => Number(x) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
 }
 
 export function defaultManifest(): ProtocolManifest {
@@ -187,6 +241,7 @@ export function defaultManifest(): ProtocolManifest {
     protocolVersion: "0.1.0",
     defaultRootRepo: DEFAULT_ROOT_REPO,
     masterGithubUser: MASTER_GITHUB_USER,
+    rootId: DEFAULT_ROOT_ID,
     registryShards: shards,
     contactsShards: Array.from({ length: CONTACTS_SHARD_COUNT }, (_, i) =>
       contactsShardRepo(i.toString(16)),
@@ -198,8 +253,133 @@ export function defaultManifest(): ProtocolManifest {
   };
 }
 
+/** One recorded step of a multi-root resolution, for the diagnostics
+ *  view. Outcomes:
+ *  - "hit": this root resolved the domain (or its manifest fetched).
+ *  - "miss": the root's shard fetched but holds no entry for the domain.
+ *  - "manifest-fallback": the primary's manifest was unreachable, so
+ *    the built-in default manifest stands in (today's behaviour).
+ *  - "skipped-unreachable": a peer root (or its shard) could not be
+ *    fetched — peers are best-effort, skipped not fatal.
+ *  - "skipped-no-root-id" / "skipped-root-id-mismatch": a peer
+ *    manifest that does not identify itself, or names another root.
+ *  - "skipped-newer-protocol": a peer manifest with a protocolVersion
+ *    newer than this client understands.
+ *  - "skipped-invalid-manifest": a peer manifest that does not parse.
+ *  - "superseded-by-primary" / "superseded-by-peer": the root also
+ *    claims the domain, but an earlier root's entry wins.
+ *  - "corrupt": a shard that downloaded but failed to decompress/parse,
+ *    or an entry whose shard disagrees with SHA256(domain).
+ *  - "wayback-hit" / "wayback-miss": the Wayback tail (step 4). */
+export type ResolveAttemptOutcome =
+  | "hit"
+  | "miss"
+  | "manifest-fallback"
+  | "skipped-unreachable"
+  | "skipped-no-root-id"
+  | "skipped-root-id-mismatch"
+  | "skipped-newer-protocol"
+  | "skipped-invalid-manifest"
+  | "superseded-by-primary"
+  | "superseded-by-peer"
+  | "corrupt"
+  | "wayback-hit"
+  | "wayback-miss";
+
+export interface ResolveAttempt {
+  rootId: string;
+  rootRepo: string;
+  kind: "manifest" | "shard" | "wayback";
+  outcome: ResolveAttemptOutcome;
+  detail?: string;
+}
+
+/** A resolved domain, with where the answer came from. `resolve()`
+ *  returns only the entry; `resolveDetailed()` returns this. */
+export interface ResolvedEntry {
+  entry: RegistryEntry;
+  /** Client-local id of the root the entry came from ("wayback" when
+   *  the answer is an archived snapshot). */
+  viaRootId: string;
+  /** Repo of that root, or "" for a Wayback answer. */
+  viaRepo: string;
+  /** Display label of that root ("Wayback Machine snapshot" for one). */
+  viaLabel: string;
+  viaKind: "root" | "wayback";
+  /** Present only for a Wayback answer: the snapshot the entry came
+   *  from, so the UI can label it as archived content with its date —
+   *  never as a live registration. */
+  snapshot?: { timestamp: string; displayDate: string; url: string };
+  /** Every root tried, in order, with what happened. */
+  attempts: ResolveAttempt[];
+  /** Other roots that also claim this domain (their entries lose).
+   *  Empty when no other root claims it. */
+  conflicts: Array<{ rootId: string; repo: string; label: string }>;
+}
+
+export interface LoadedSite extends ResolvedEntry {
+  site: SiteDocument;
+}
+
+/** A shard that downloaded but is unusable: it fails to decompress or
+ *  parse, or an entry's `shard` disagrees with SHA256(domain). A
+ *  corrupt shard throws — it must NOT fall through to a peer. */
+export class CorruptShardError extends Error {
+  constructor(
+    public readonly rootId: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "CorruptShardError";
+  }
+}
+
+type ShardLookup =
+  | { status: "hit"; entry: RegistryEntry }
+  | { status: "miss" }
+  | { status: "unreachable"; detail: string };
+
+export interface RegistryResolverOptions {
+  /** The roots to resolve against, in fallback order (first = primary).
+   *  A function is re-read on every resolution, so the shell can swap
+   *  the list live from Settings. Defaults to the single default root,
+   *  so a resolver built with no options behaves exactly as before. */
+  roots?: RootRegistry[] | (() => RootRegistry[]);
+  /** Fetch for Wayback CDX lookups (step 4). Defaults to an adapter
+   *  over the CachedFetcher's text fetch; the shell passes the real
+   *  `waybackFetch` (Tauri Rust command — web.archive.org sends no
+   *  CORS headers, so a plain window.fetch is blocked in the WebView).
+   *  Tests pass a mock. */
+  waybackFetch?: NetworkFetch;
+}
+
 export class RegistryResolver {
-  constructor(private readonly fetcher: CachedFetcher) {}
+  private rootsSource: RootRegistry[] | (() => RootRegistry[]);
+  private readonly waybackFetchOpt?: NetworkFetch;
+
+  constructor(
+    private readonly fetcher: CachedFetcher,
+    opts?: RegistryResolverOptions,
+  ) {
+    this.rootsSource = opts?.roots ?? [defaultRootRegistry()];
+    this.waybackFetchOpt = opts?.waybackFetch;
+  }
+
+  /** Replace the roots list (Settings changes). The next resolution
+   *  uses the new list. */
+  setRoots(roots: RootRegistry[]): void {
+    this.rootsSource = roots;
+  }
+
+  /** The roots this resolver consults, in fallback order. An empty
+   *  list can never be stored (removing the last root is refused), but
+   *  a caller-built empty list falls back to the default root rather
+   *  than resolving against nothing. The first entry is the primary. */
+  private currentRoots(): RootRegistry[] {
+    const roots =
+      typeof this.rootsSource === "function" ? this.rootsSource() : this.rootsSource;
+    return roots.length > 0 ? roots : [defaultRootRegistry()];
+  }
 
   /** Fetch the protocol-root manifest; on any failure fall back to the
    *  built-in default (same shard list, same master) so resolution still
@@ -216,39 +396,443 @@ export class RegistryResolver {
     }
   }
 
-  /** Resolve a domain to its RegistryEntry via its hash shard.
-   *  Tries registry.json.zst first, plain registry.json on 404. A
-   *  .zst that downloads but fails to decompress is a corrupt shard
-   *  and throws — it does NOT silently fall back to the plain file. */
-  async resolve(domain: string): Promise<RegistryEntry> {
-    if (!isValidDomain(domain)) throw new Error(`invalid domain: ${domain}`);
-    const zstUrl = await registryShardZstUrl(domain);
+  /** Look up one domain's entry in one root's shard (from that root's
+   *  manifest). Tries registry.json.zst first, plain registry.json on
+   *  404. A .zst that downloads but fails to decompress/parse, or an
+   *  entry whose `shard` disagrees with SHA256(domain), is a corrupt
+   *  shard and throws CorruptShardError — it does NOT silently fall
+   *  back to the plain file, and the caller must NOT fall through to a
+   *  peer on it. A shard that cannot be fetched at all (network/404 on
+   *  both forms) is "miss" / "unreachable", not corruption. */
+  private async lookupShardInRoot(
+    root: RootRegistry,
+    manifest: ProtocolManifest,
+    domain: string,
+    shardHex: string,
+  ): Promise<ShardLookup> {
+    const corrupt = (detail: string): CorruptShardError =>
+      new CorruptShardError(root.id, `corrupt shard in root "${root.repo}": ${detail}`);
+    const zstUrl = await registryShardZstUrlForRoot(manifest, domain);
     assertRawReadUrl(zstUrl);
-    const zst = await this.fetcher.fetchBytes(zstUrl);
+    let bytes: Uint8Array | null;
+    try {
+      bytes = (await this.fetcher.fetchBytes(zstUrl)).bytes;
+    } catch (err) {
+      return {
+        status: "unreachable",
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
     let shard: Map<string, RegistryEntry>;
-    if (zst.bytes) {
-      shard = parseRegistryShard(await decompressJson(zst.bytes));
+    if (bytes) {
+      try {
+        shard = parseRegistryShard(await decompressJson(bytes));
+      } catch (err) {
+        throw corrupt(
+          `the shard for ${domain} downloads but does not decompress/parse (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
     } else {
-      const url = await registryShardUrl(domain);
+      const url = await registryShardUrlForRoot(manifest, domain);
       assertRawReadUrl(url);
-      const res = await this.fetcher.fetch(url);
-      shard = parseRegistryShard(JSON.parse(res.body));
+      let res;
+      try {
+        res = await this.fetcher.fetch(url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // A plain shard that 404s means the root has no shard for this
+        // domain — a miss, not an error. Any other fetch failure is
+        // "unreachable" so the caller can try the next root.
+        if (/HTTP 404/.test(msg)) return { status: "miss" };
+        return { status: "unreachable", detail: msg };
+      }
+      try {
+        shard = parseRegistryShard(JSON.parse(res.body));
+      } catch (err) {
+        throw corrupt(
+          `the shard for ${domain} downloads but does not parse (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
     }
     const entry = shard.get(domain.toLowerCase());
-    if (!entry) throw new Error(`domain not registered: ${domain}`);
-    const shardHex = await shardForDomain(domain);
+    if (!entry) return { status: "miss" };
     if (entry.shard !== shardHex) {
-      throw new Error(
+      throw corrupt(
         `registry entry for ${domain} is in the wrong shard: entry says ${entry.shard}, SHA256 says ${shardHex}`,
       );
     }
-    return entry;
+    return { status: "hit", entry };
+  }
+
+  /** Default Wayback fetch: the CachedFetcher's text fetch, adapted to
+   *  the NetworkFetch shape listSnapshots needs. The shell overrides
+   *  this with the Tauri-aware waybackFetch (CORS). */
+  private async adapterWaybackFetch(
+    url: string,
+  ): Promise<{ status: number; headers: { get: (name: string) => string | null }; text: () => Promise<string> }> {
+    const res = await this.fetcher.fetch(url);
+    return {
+      status: res.status,
+      headers: { get: (_name: string) => null },
+      text: async () => res.body,
+    };
+  }
+
+  /** Wayback tail (design §3 step 3, §6 step 4): the documented last
+   *  resort, only when no root resolves the domain. The existing Time
+   *  Machine path (CDX lookup, latest preserved snapshot) is run
+   *  against the PRIMARY root's shard URLs — .zst first, then plain.
+   *  A snapshot that holds a valid entry for the domain resolves it,
+   *  labelled as archived content with its snapshot date. Returns null
+   *  when Wayback has nothing (the caller then throws "not
+   *  registered"); a snapshot shard that is corrupt throws
+   *  CorruptShardError, like any corrupt shard. */
+  private async tryWaybackTail(
+    domain: string,
+    shardHex: string,
+    primary: RootRegistry,
+    primaryManifest: ProtocolManifest,
+    attempts: ResolveAttempt[],
+  ): Promise<ResolvedEntry | null> {
+    const fetchFn: NetworkFetch =
+      this.waybackFetchOpt ?? ((url, init) => this.adapterWaybackFetch(url));
+    const targets: Array<{ url: string; zst: boolean }> = [
+      { url: await registryShardZstUrlForRoot(primaryManifest, domain), zst: true },
+      { url: await registryShardUrlForRoot(primaryManifest, domain), zst: false },
+    ];
+    for (const { url, zst } of targets) {
+      let snapshots;
+      try {
+        snapshots = await listSnapshots(url, fetchFn);
+      } catch (err) {
+        attempts.push({
+          rootId: "wayback",
+          rootRepo: "",
+          kind: "wayback",
+          outcome: "wayback-miss",
+          detail: `CDX lookup for ${url} failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        continue;
+      }
+      const snapshot = latestSnapshot(snapshots);
+      if (!snapshot) {
+        attempts.push({
+          rootId: "wayback",
+          rootRepo: "",
+          kind: "wayback",
+          outcome: "wayback-miss",
+          detail: `no Wayback Machine snapshot exists for ${url}`,
+        });
+        continue;
+      }
+      try {
+        let shard: Map<string, RegistryEntry>;
+        if (zst) {
+          const { bytes } = await this.fetcher.fetchBytes(snapshot.idUrl);
+          if (!bytes) {
+            attempts.push({
+              rootId: "wayback",
+              rootRepo: "",
+              kind: "wayback",
+              outcome: "wayback-miss",
+              detail: `snapshot ${snapshot.timestamp} of ${url} is no longer readable`,
+            });
+            continue;
+          }
+          shard = parseRegistryShard(await decompressJson(bytes));
+        } else {
+          const res = await this.fetcher.fetch(snapshot.idUrl);
+          shard = parseRegistryShard(JSON.parse(res.body));
+        }
+        const entry = shard.get(domain.toLowerCase());
+        if (!entry) {
+          attempts.push({
+            rootId: "wayback",
+            rootRepo: "",
+            kind: "wayback",
+            outcome: "wayback-miss",
+            detail: `snapshot ${snapshot.timestamp} of ${url} holds no entry for ${domain}`,
+          });
+          continue;
+        }
+        if (entry.shard !== shardHex) {
+          throw new CorruptShardError(
+            "wayback",
+            `archived registry entry for ${domain} is in the wrong shard: entry says ${entry.shard}, SHA256 says ${shardHex}`,
+          );
+        }
+        attempts.push({
+          rootId: "wayback",
+          rootRepo: "",
+          kind: "wayback",
+          outcome: "wayback-hit",
+          detail: `snapshot ${snapshotDisplayDate(snapshot)}`,
+        });
+        return {
+          entry,
+          viaRootId: "wayback",
+          viaRepo: "",
+          viaLabel: "Wayback Machine snapshot",
+          viaKind: "wayback",
+          snapshot: {
+            timestamp: snapshot.timestamp,
+            displayDate: snapshotDisplayDate(snapshot),
+            url: snapshot.waybackUrl,
+          },
+          attempts,
+          conflicts: [],
+        };
+      } catch (err) {
+        if (err instanceof CorruptShardError) {
+          attempts.push({
+            rootId: "wayback",
+            rootRepo: "",
+            kind: "wayback",
+            outcome: "corrupt",
+            detail: err.message,
+          });
+          throw err;
+        }
+        attempts.push({
+          rootId: "wayback",
+          rootRepo: "",
+          kind: "wayback",
+          outcome: "wayback-miss",
+          detail: `snapshot ${snapshot.timestamp} of ${url} could not be read: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        continue;
+      }
+    }
+    return null;
+  }
+
+  /** Multi-root resolution (design §3, §4). Fallback order per domain:
+   *  primary → peers in list order → (step 4) Wayback. The first root
+   *  with a valid entry wins; a corrupt shard anywhere throws instead
+   *  of falling through to a peer. With `scanConflicts` the resolver
+   *  keeps consulting later roots after the winner, so peer claims for
+   *  the same domain are recorded as superseded/conflicts (the reader
+   *  needs them for the "claimed in two roots" notice); without it the
+   *  resolver stops at the first hit — the §3 fast path `resolve()`
+   *  keeps. */
+  private async resolveInternal(
+    domain: string,
+    scanConflicts: boolean,
+  ): Promise<ResolvedEntry> {
+    if (!isValidDomain(domain)) throw new Error(`invalid domain: ${domain}`);
+    const roots = this.currentRoots();
+    const attempts: ResolveAttempt[] = [];
+    const shardHex = await shardForDomain(domain);
+    let winner: { entry: RegistryEntry; root: RootRegistry } | null = null;
+    const conflicts: ResolvedEntry["conflicts"] = [];
+    // The primary root's manifest, for the Wayback tail (the tail looks
+    // up the primary root's shard URLs in the archive).
+    let primaryManifest: ProtocolManifest | null = null;
+    const push = (
+      root: RootRegistry,
+      kind: ResolveAttempt["kind"],
+      outcome: ResolveAttemptOutcome,
+      detail?: string,
+    ): void => {
+      attempts.push({ rootId: root.id, rootRepo: root.repo, kind, outcome, detail });
+    };
+
+    for (let i = 0; i < roots.length; i++) {
+      const root = roots[i] as RootRegistry;
+      const isPrimary = i === 0;
+      // --- manifest ---
+      let manifest: ProtocolManifest;
+      if (isPrimary) {
+        // The primary's manifest step. When the primary IS the default
+        // root, the built-in default manifest is used with NO live
+        // fetch: today's resolve() never fetched the manifest, and the
+        // built-in default is the default root's manifest (same shard
+        // list, same master) — so single-root behaviour stays exactly
+        // as before, and the single-root baseline tests (which pin the
+        // fetch pattern) still pass unchanged. The live primary
+        // manifest stays available via manifest() for callers that
+        // need it. A non-default (fork) primary has an unknown shard
+        // layout, so its manifest is fetched; on any failure it falls
+        // back to the built-in default, exactly like manifest().
+        if (root.repo === DEFAULT_ROOT_REPO) {
+          manifest = defaultManifest();
+          push(root, "manifest", "hit", "default root — built-in manifest, no live fetch");
+        } else {
+          try {
+            assertRawReadUrl(root.manifestUrl);
+            const res = await this.fetcher.fetch(root.manifestUrl);
+            manifest = parseManifest(JSON.parse(res.body));
+            push(root, "manifest", "hit");
+          } catch {
+            manifest = defaultManifest();
+            push(
+              root,
+              "manifest",
+              "manifest-fallback",
+              "primary manifest unreachable — using the built-in default manifest",
+            );
+          }
+        }
+      } else {
+        // Peers are best-effort: a peer whose manifest does not fetch
+        // cleanly is skipped with a recorded attempt, never an error.
+        try {
+          assertRawReadUrl(root.manifestUrl);
+          const res = await this.fetcher.fetch(root.manifestUrl);
+          manifest = parseManifest(JSON.parse(res.body));
+        } catch (err) {
+          push(
+            root,
+            "manifest",
+            "skipped-unreachable",
+            err instanceof Error ? err.message : String(err),
+          );
+          continue;
+        }
+        push(root, "manifest", "hit");
+        // A peer manifest without rootId is rejected — peers must
+        // identify themselves. A manifest naming a different root is
+        // rejected, not silently adopted.
+        if (manifest.rootId === undefined) {
+          push(
+            root,
+            "manifest",
+            "skipped-no-root-id",
+            "peer manifest has no rootId — peers must identify themselves",
+          );
+          continue;
+        }
+        if (manifest.rootId !== root.id) {
+          push(
+            root,
+            "manifest",
+            "skipped-root-id-mismatch",
+            `peer manifest names root "${manifest.rootId}", not "${root.id}"`,
+          );
+          continue;
+        }
+        // A peer manifest with a newer protocolVersion than the client
+        // understands is skipped — a peer must not upgrade the
+        // client's protocol by existing. Older versions resolve
+        // normally; version only gates features, never identity.
+        if (compareProtocolVersions(manifest.protocolVersion, PROTOCOL_VERSION) > 0) {
+          push(
+            root,
+            "manifest",
+            "skipped-newer-protocol",
+            `peer protocolVersion ${manifest.protocolVersion} is newer than this client understands (${PROTOCOL_VERSION})`,
+          );
+          continue;
+        }
+      }
+      // --- shard ---
+      if (isPrimary) primaryManifest = manifest;
+      let lookup: ShardLookup;
+      try {
+        lookup = await this.lookupShardInRoot(root, manifest, domain, shardHex);
+      } catch (err) {
+        if (err instanceof CorruptShardError) {
+          push(root, "shard", "corrupt", err.message);
+          // A corrupt shard is a loud failure, not a quiet peer answer.
+          // Before a winner exists it throws and no peer is consulted.
+          // During the conflict scan the winner already stands, so a
+          // corrupt later root is recorded in the attempt list instead
+          // of failing a resolution that already has its answer.
+          if (winner) continue;
+          throw err;
+        }
+        throw err;
+      }
+      if (lookup.status === "unreachable") {
+        push(root, "shard", "skipped-unreachable", lookup.detail);
+        continue;
+      }
+      if (lookup.status === "miss") {
+        push(root, "shard", "miss");
+        continue;
+      }
+      if (!winner) {
+        winner = { entry: lookup.entry, root };
+        push(root, "shard", "hit");
+        if (!scanConflicts) break;
+      } else {
+        // The domain is claimed in two roots: the earlier root wins,
+        // the later claim is recorded, never merged or shown as an
+        // alternative site.
+        conflicts.push({ rootId: root.id, repo: root.repo, label: root.label });
+        push(
+          root,
+          "shard",
+          winner.root.primary ? "superseded-by-primary" : "superseded-by-peer",
+          `also claims ${domain}; the ${winner.root.primary ? "primary" : "first peer"} root's entry wins`,
+        );
+      }
+    }
+
+    if (!winner) {
+      // Wayback as the documented last resort (§3 step 3, §6 step 4):
+      // only when no root resolves the domain. A Wayback answer comes
+      // back labelled as archived content with its snapshot date.
+      const primary = roots[0] as RootRegistry;
+      if (primary && primaryManifest) {
+        const archived = await this.tryWaybackTail(
+          domain,
+          shardHex,
+          primary,
+          primaryManifest,
+          attempts,
+        );
+        if (archived) return archived;
+      }
+      throw new Error(
+        `domain not registered: ${domain} (tried ${roots.length} root${roots.length === 1 ? "" : "s"}: ${attempts.map((a) => `${a.rootId}/${a.kind}=${a.outcome}`).join(", ")})`,
+      );
+    }
+    return {
+      entry: winner.entry,
+      viaRootId: winner.root.id,
+      viaRepo: winner.root.repo,
+      viaLabel: winner.root.label,
+      viaKind: "root",
+      attempts,
+      conflicts,
+    };
+  }
+
+  /** Resolve a domain to its RegistryEntry. Fast path (§3): the
+   *  primary root first, then peers in list order; the first valid
+   *  entry wins and later roots are not consulted. A shard that
+   *  downloads but fails to decompress, or an entry whose `shard`
+   *  disagrees with SHA256(domain), throws — it must NOT fall through
+   *  to a peer. With a single root this is exactly today's path. */
+  async resolve(domain: string): Promise<RegistryEntry> {
+    return (await this.resolveInternal(domain, false)).entry;
+  }
+
+  /** Resolve with the full story: which root answered, every root
+   *  tried, and any other roots that claim the same domain. Consults
+   *  all roots even after the winner, so conflicts are visible; the
+   *  answer is still the first root's entry. */
+  async resolveDetailed(domain: string): Promise<ResolvedEntry> {
+    return this.resolveInternal(domain, true);
   }
 
   /** Resolve + fetch the site document, trying mirrors in order.
    *  Tries site.json.zst first, plain site.json on 404, per backend. */
   async loadSite(domain: string): Promise<SiteDocument> {
     const entry = await this.resolve(domain);
+    return this.loadSiteFromEntry(entry);
+  }
+
+  /** loadSite with the resolution story attached (which root answered,
+   *  attempts, conflicts) for the reader's attribution + diagnostics. */
+  async loadSiteDetailed(domain: string): Promise<LoadedSite> {
+    const resolved = await this.resolveDetailed(domain);
+    const site = await this.loadSiteFromEntry(resolved.entry);
+    return { ...resolved, site };
+  }
+
+  private async loadSiteFromEntry(entry: RegistryEntry): Promise<SiteDocument> {
     const backends = [entry.backend, ...(entry.mirrors ?? [])];
     let lastError: unknown = null;
     for (const backend of backends) {
@@ -266,7 +850,7 @@ export class RegistryResolver {
       }
     }
     throw new Error(
-      `could not load site ${domain} from any backend: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+      `could not load site ${entry.domain} from any backend: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
     );
   }
 }

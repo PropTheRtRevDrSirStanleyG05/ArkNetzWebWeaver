@@ -7,6 +7,7 @@ import {
   BUNDLE_MANIFEST_PATH,
   BUNDLE_SITE_PATH,
   buildZip,
+  bundleFilename,
   bundleMediaUrl,
   bundleSummary,
   collectMediaRefs,
@@ -149,6 +150,15 @@ test("offline: pack/unpack round-trip preserves the document and cached media", 
   assert.deepEqual([...opened.files.get("assets/0.webp")!], [...posterBytes]);
 });
 
+test("hunt 7: a domain that already ends in .arknetz does not get the extension doubled", () => {
+  assert.equal(bundleFilename("cinema.orion"), "cinema.orion.arknetz");
+  assert.equal(bundleFilename("welcome.arknetz"), "welcome.arknetz");
+  assert.equal(bundleFilename("site"), "site.arknetz");
+  // The packed bundle carries the same filename the Save button downloads.
+  const packed = packSiteOffline({ ...sampleDoc(), domain: "welcome.arknetz" }, []);
+  assert.equal(packed.filename, "welcome.arknetz");
+});
+
 test("offline: media without cached bytes is listed as missing with a reason, never a silent blank", () => {
   const packed = packSiteOffline(sampleDoc(), []);
   assert.equal(packed.cachedCount, 0);
@@ -182,6 +192,20 @@ test("offline: open with zero network — render uses only embedded bytes", () =
   assert.equal(opened.unavailable[0]!.hotlink, VIDEO);
   assert.equal(collectMediaRefs(sampleDoc()).length, 2);
   assert.match(bundleSummary(packed), /1 saved offline, 1 not included/);
+});
+
+// Hunt 8: a site with no media used to summarise as "0 media files, 0
+// saved offline" — as if the save had failed, when the site itself was
+// saved. The summary now names the site save.
+test("offline: bundle summary for a media-free site names the site save", () => {
+  const plainDoc: SiteDocument = {
+    domain: "cinema.orion",
+    title: "Indie Cinema",
+    blocks: [{ type: "h1", text: "Welcome" }],
+  };
+  const packed = packSiteOffline(plainDoc, []);
+  assert.match(bundleSummary(packed), /site saved offline/);
+  assert.doesNotMatch(bundleSummary(packed), /0 saved offline/);
 });
 
 // Hunt 6: the bundle's embedded media must actually RENDER when the
@@ -336,6 +360,21 @@ test("stats: IA play counts via archive.org/metadata/<id> (mocked) and comment c
   );
   assert.equal(missing.plays, null);
   assert.match(missing.reason ?? "", /HTTP 404/);
+
+  // Hunt 8: a thrown fetch used to surface as "IA metadata fetch
+  // failed: TypeError: Failed to fetch" — raw exception text in a
+  // user-facing reason. It now becomes a plain retry sentence.
+  const down = await fetchIaPlayCount(
+    async () => {
+      throw new TypeError("Failed to fetch");
+    },
+    "demo-item",
+    settings,
+  );
+  assert.equal(down.plays, null);
+  assert.equal(down.skipped, false);
+  assert.doesNotMatch(down.reason ?? "", /TypeError|Failed to fetch/);
+  assert.match(down.reason ?? "", /Couldn't reach archive\.org/);
 
   const ghFetch = async (url: string) => {
     assert.equal(url, "https://api.github.com/repos/alice/site/issues/7");
