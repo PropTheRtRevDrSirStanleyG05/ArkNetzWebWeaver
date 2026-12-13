@@ -3724,3 +3724,94 @@ tiles with a real peer; the 531px editor bar and ⚙ toggle on a real
 attribution in the running app. APK install of a build containing
 these fixes — none built here (no `tauri build` was run; the release
 is held until he says go, and the push itself waits for his go).
+
+## Bug hunt 10 — regression sweep + leftover wiring + fresh sweep, 2026-12-13
+
+Hunts 7+8+9 were pushed 2026-12-05 (remote head `d8a39e73`); the
+local-only hold is over — this hunt pushed verified batches to main
+as they landed. No release, no tag, no version bump; v0.5.1 remains
+Latest. Full record: `qa-screenshots/hunt10/HUNT10-NOTES.md`.
+
+- Regression sweep: **no hunt-9 regression survives, zero defects**
+  (multi-root resolver fallback/conflicts/gates/corrupt rule,
+  Root Registries UI full cycle live, Resolved-via attribution
+  unit+code, all 13 state-machine fixes, 44px CSS live, holdovers
+  hold; targeted 277/277 + 45/45). One observation fixed by the
+  coordinator: `parseRootList` enforced exactly-one-primary but not
+  primary-first, while the resolver treats `roots[0]` as primary —
+  now normalised primary-first (peer order kept) + 1 test.
+- **Leftovers wired.** (a) Mailing lists into compose/send:
+  `planMailSend` expands list addresses field-by-field with
+  plain-words preview copy, unknown lists refuse plainly with the
+  draft kept, large lists (≥50) seal once into an own-token
+  `mail-outbox` repo with pointer delivery, receive side unwraps
+  pointer mail into the inbox; `loadMailListStore` loads each
+  domain's `mail_lists.json.zst` own-domain-only. (b) Site-doc
+  Wayback failover in `loadSite`: after every live backend
+  genuinely fails, the archived copy is served labelled "Archived
+  copy … This is not the live site"; never masks a live site;
+  both-fail is plain copy. (c) `readWithMirrors` now throws
+  `MirrorReadError` with plain copy; raw diagnostics stay in
+  `attempts`. 15 new tests + 1 updated.
+- Fresh sweep (Search, Comments, Watch, Offline, Stats, Domains,
+  Accounts, Backends, Settings live at 360/390/412/1280; 0 console/
+  page errors, 0 overflow, 0 sub-44px targets, disabled contrast
+  6.87:1): **21 defects fixed, 22 new tests** — offline bundles
+  silently omitted sub-page media + malformed-manifest raw
+  TypeError; comment parent cycles vanished comments, depth bypass
+  on clock skew, owner moderation login case; ≤10s clips watched
+  at 0:00, resume percent >100; VIEW_PING duplicates/fractions/
+  empty-ping-deleted-as-tallied, IA play-count raw SyntaxError,
+  stats toggle focus loss; non-ASCII titles unsearchable, trending
+  duplicates; `allowed_paths` escape via `blog/../about` and
+  fail-open with no patterns (now normalised + fails closed); ipfs
+  dead-end copy, mirror summary miscount; unchecked domain
+  availability claimed as "is available"; raw DOMException /
+  `Failed to fetch` error corners routed through
+  `friendlyErrorMessage`. Sibling-file defect S1 (raw exception
+  text in the reader's "Resolution details" via attempt `detail`)
+  fixed by the coordinator: every err-derived detail routes through
+  `friendlyErrorMessage` at record time in `registry.ts` + 1 test.
+- Performance vs hunt 9: dist 5,222,618 → 5,349,548 B; transferred
+  1,529–1,535 KiB/109 res → 1,580–1,581 KiB/110 res (wiring);
+  editor bar 531px collapsed / 627px open at 360px, exact. Timings
+  are load noise (VM load 6–14 on 1.5 CPUs all hunt), not
+  comparable; a quiet re-run is still owed before claiming timing
+  parity.
+- Coordinator re-ran the final battery on the merged tree:
+  **992 pass, 0 fail** (953 baseline + 39: wiring 15, parseRootList
+  1, sweep 22, S1 1). `npx tsc --noEmit` exit 0. `cargo check
+  --offline` exit 0 (1 pre-existing warning); `cargo test --offline
+  --lib` 2 passed / 0 failed / 2 ignored.
+- Environment repairs: VM reset wiped `node_modules` (restored via
+  `npm install`, lockfile noise reverted) and the Tauri -dev
+  packages + restored Hatch-patched libzstd1 (`+hatch2`) —
+  repaired per the standing procedure (downgrade libzstd1 first,
+  reinstall -dev packages, restore patched `.so` from
+  `build/sysdeps-backup/`, md5 `6539c4a4…`). Puppeteer Chrome also
+  wiped; agents replaced it same-version (156).
+- Pushes (connector push-files, changed paths only, sync-base
+  checked, byte-verified, sync record appended each time):
+  wiring 9 files → remote head `07714add`; parseRootList 2 files →
+  `3210a75f`; sweep 14 files → `664887d9`; S1 2 files → `bf3d41b3`;
+  this record → final head (see HUNT10-NOTES.md). Local commits
+  `c808ed1`, `9e1a7a2`, `c74fed7`, `9073fc4`, plus this record.
+  Sync record also repaired at hunt start: the confirmed
+  2026-12-05 hunts 7+8+9 push had no entry; recovered from that
+  result (57 paths, head `d8a39e73`) without repeating the write.
+
+### Still needs Stanley's phone
+
+Real IA bytes through the media cache; opening a phone-saved bundle;
+sign-in end to end (real `__TAURI__.core.invoke` hop); dropdown menu
+on the Pixel; Continue Watching / My List on a real reload; live Time
+Machine lookup; live domain claim; collab/mail/vault/two-device call
+with real peers; any real P2P connection; populated PooledDrive view
+with real vaults; a real signed-in mail send (incl. the new
+mailing-list expansion + large-list outbox against real repos);
+publishing staged sub-delegations; Calls tiles with a real peer; the
+531px editor bar and ⚙ toggle on a real 360px phone; Root Registries
+section, "Resolved via …" attribution, and the archived-site label
+in the running app. APK install of a build containing these fixes —
+none built here (no `tauri build` was run; the release is held until
+he says go).
