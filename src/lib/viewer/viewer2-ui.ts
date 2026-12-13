@@ -176,7 +176,7 @@ export async function streamingViewModel(
       episodeId: p.episodeId,
       episodeTitle: p.episodeId,
       resumeLabel: `${STREAMING_COPY.resumePrefix} ${formatTimestamp(p.positionSeconds)}`,
-      percent: p.durationSeconds > 0 ? Math.round((p.positionSeconds / p.durationSeconds) * 100) : 0,
+      percent: p.durationSeconds > 0 ? Math.min(100, Math.max(0, Math.round((p.positionSeconds / p.durationSeconds) * 100))) : 0,
     }));
   const myListIds = new Set(myListSeries.map((s) => s.id));
   const fallbackMyList = (await myListStore.getAll())

@@ -260,9 +260,12 @@ const STOPWORDS = new Set([
  *  stopwords and 1-character tokens. Domain dots and hyphens split too,
  *  so "computers.edu" indexes as ["computers", "edu"]. */
 export function tokenize(text: string): string[] {
+  // Hunt 10: Unicode letters/digits, not just a-z0-9 — "Café" used to
+  // tokenise to ["caf"], so accented titles could never be found by
+  // their real name.
   return text
     .toLowerCase()
-    .split(/[^a-z0-9]+/)
+    .split(/[^\p{L}\p{N}]+/u)
     .filter((t) => t.length > 1 && !STOPWORDS.has(t));
 }
 
@@ -342,7 +345,7 @@ export class LocalSearchIndex {
   }
 
   search(query: string, opts?: SearchOptions): SearchHit[] {
-    const terms = tokenize(query);
+    const terms = [...new Set(tokenize(query))]; // a repeated term must not double the score
     if (terms.length === 0) return [];
     const scores = new Map<string, { score: number; matched: Set<string> }>();
     for (const q of terms) {
@@ -357,7 +360,7 @@ export class LocalSearchIndex {
         }
       }
     }
-    const limit = opts?.limit ?? 20;
+    const limit = Math.max(0, opts?.limit ?? 20);
     return [...scores.entries()]
       .map(([domain, hit]) => ({ card: this.cards.get(domain) as MetadataCard, score: hit.score, matchedTerms: [...hit.matched].sort() }))
       .filter((h) => h.card !== undefined)
@@ -520,7 +523,21 @@ export function buildTrendingFeed(
   const at = now ?? Math.floor(Date.now() / 1000);
   const windowStart = at - TRENDING_WINDOW_SECONDS;
   const byDomain = new Map(cards.map((c) => [c.domain, c]));
-  return activity
+  // Hunt 10: merge duplicate activity rows for one site (two shards /
+  // a rebuilt mirror) instead of listing the site twice.
+  const merged = new Map<string, SiteActivity>();
+  for (const a of activity) {
+    const prev = merged.get(a.domain);
+    if (prev) {
+      prev.comments += a.comments;
+      prev.reactions += a.reactions;
+      prev.lastActivityAt = Math.max(prev.lastActivityAt, a.lastActivityAt);
+    } else {
+      merged.set(a.domain, { ...a });
+    }
+  }
+  const activityRows = [...merged.values()];
+  return activityRows
     .filter((a) => a.lastActivityAt >= windowStart && a.comments + a.reactions > 0)
     .map((a) => {
       const card = byDomain.get(a.domain);
@@ -536,8 +553,8 @@ export function buildTrendingFeed(
     .sort(
       (a, b) =>
         b.activityScore - a.activityScore ||
-        (activity.find((x) => x.domain === b.card.domain)?.lastActivityAt ?? 0) -
-          (activity.find((x) => x.domain === a.card.domain)?.lastActivityAt ?? 0) ||
+        (activityRows.find((x) => x.domain === b.card.domain)?.lastActivityAt ?? 0) -
+          (activityRows.find((x) => x.domain === a.card.domain)?.lastActivityAt ?? 0) ||
         b.card.updated_timestamp - a.card.updated_timestamp,
     );
 }
@@ -546,7 +563,7 @@ export function buildTrendingFeed(
 export function buildNewlyUpdatedFeed(cards: MetadataCard[], limit = 20): MetadataCard[] {
   return [...cards]
     .sort((a, b) => b.updated_timestamp - a.updated_timestamp || a.domain.localeCompare(b.domain))
-    .slice(0, limit);
+    .slice(0, Math.max(0, limit));
 }
 
 // ---------------------------------------------------------------------------

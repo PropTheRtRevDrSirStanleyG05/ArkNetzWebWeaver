@@ -98,7 +98,7 @@ export function renderStatsPanelHtml(deps: StatsPanelDeps): string {
  */
 export function mountStatsPanel(root: HTMLElement, deps: StatsPanelDeps): void {
   let settings: TelemetrySettings = { ...deps.settings };
-  const render = (): void => {
+  const render = (focusId?: string): void => {
     root.innerHTML = renderStatsPanelHtml({ ...deps, settings });
     const viewCounterBtn = root.querySelector<HTMLElement>(
       "#an-stats-toggle-view-counter",
@@ -109,13 +109,19 @@ export function mountStatsPanel(root: HTMLElement, deps: StatsPanelDeps): void {
     viewCounterBtn?.addEventListener("click", () => {
       settings = { ...settings, publicViewCounter: !settings.publicViewCounter };
       deps.onSettingsChange?.(settings);
-      render();
+      render("an-stats-toggle-view-counter");
     });
     strictBtn?.addEventListener("click", () => {
       settings = { ...settings, strictOffline: !settings.strictOffline };
       deps.onSettingsChange?.(settings);
-      render();
+      render("an-stats-toggle-strict-offline");
     });
+    // Hunt 10: re-rendering innerHTML destroys the focused toggle, so
+    // keyboard focus fell to the body after every flip. Put it back.
+    if (focusId) {
+      const target = root.querySelector<HTMLElement>(`#${focusId}`) as HTMLButtonElement | null;
+      if (target && typeof target.focus === "function") target.focus();
+    }
   };
   render();
 }

@@ -51,15 +51,31 @@ export function can(role: TeamRole, flag: RoleFlag): boolean {
 }
 
 /** Path check for allowed_paths: "blog/*" matches "blog/hello" but not
- *  "about". A role with no allowedPaths (or without the allowed_paths
- *  flag) may edit every path. */
+ *  "about". A role without the allowed_paths flag may edit every path.
+ *  Hunt 10: the flag with NO patterns fails closed (it used to mean
+ *  "edit everything", the opposite of what setting the flag says), and
+ *  paths are normalised first so "blog/../about" cannot escape the
+ *  allowed prefix. */
 export function canEditPath(role: TeamRole, path: string): boolean {
   if (!role.flags.includes("allowed_paths")) return true;
   const patterns = role.allowedPaths ?? [];
-  if (patterns.length === 0) return true;
+  if (patterns.length === 0) return false;
+  const normalize = (value: string): string => {
+    const parts: string[] = [];
+    for (const part of value.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") parts.pop();
+      else parts.push(part);
+    }
+    return parts.join("/");
+  };
+  const target = normalize(path);
   return patterns.some((pattern) => {
-    if (pattern.endsWith("/*")) return path.startsWith(pattern.slice(0, -1));
-    return path === pattern;
+    if (pattern.endsWith("/*")) {
+      const prefix = normalize(pattern.slice(0, -2));
+      return target.startsWith(`${prefix}/`);
+    }
+    return target === normalize(pattern);
   });
 }
 

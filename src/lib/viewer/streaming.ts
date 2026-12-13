@@ -148,7 +148,7 @@ export function heroCarouselOrder(seriesList: Series[], limit = 5): HeroItem[] {
 
 /** Seconds -> "14:22" (or "1:04:09" past an hour). */
 export function formatTimestamp(totalSeconds: number): string {
-  const s = Math.max(0, Math.floor(totalSeconds));
+  const s = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = s % 60;
@@ -228,7 +228,14 @@ export async function saveProgress(
     episodeId,
     positionSeconds: position,
     durationSeconds,
-    watched: durationSeconds > 0 && position >= durationSeconds - 10,
+    // Hunt 10: "within the last 10 seconds" marked a <=10s clip watched
+    // at position 0. Watched needs real progress: past the halfway
+    // point and into the final 10 seconds (credits).
+    watched:
+      durationSeconds > 0 &&
+      position > 0 &&
+      position >= durationSeconds - 10 &&
+      position >= durationSeconds / 2,
     updatedAt: now,
   };
   await store.put(progress);
@@ -246,7 +253,7 @@ export async function resumePosition(
   return {
     positionSeconds: p.positionSeconds,
     formatted: formatTimestamp(p.positionSeconds),
-    percent: p.durationSeconds > 0 ? Math.round((p.positionSeconds / p.durationSeconds) * 100) : 0,
+    percent: p.durationSeconds > 0 ? Math.min(100, Math.max(0, Math.round((p.positionSeconds / p.durationSeconds) * 100))) : 0,
     remainingSeconds: Math.max(0, p.durationSeconds - p.positionSeconds),
   };
 }
@@ -276,7 +283,7 @@ export async function continueWatchingList(
       resume: {
         positionSeconds: p.positionSeconds,
         formatted: formatTimestamp(p.positionSeconds),
-        percent: found.episode.durationSeconds > 0 ? Math.round((p.positionSeconds / found.episode.durationSeconds) * 100) : 0,
+        percent: found.episode.durationSeconds > 0 ? Math.min(100, Math.max(0, Math.round((p.positionSeconds / found.episode.durationSeconds) * 100))) : 0,
       },
     });
   }

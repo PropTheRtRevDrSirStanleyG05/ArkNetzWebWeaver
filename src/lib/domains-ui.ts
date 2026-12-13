@@ -269,6 +269,10 @@ export function buildClaimViewModel(
       steps,
     };
   }
+  // Hunt 10: with no shard and no availability check, "unclaimed" only
+  // means "not checked yet" — the copy must not promise the domain is
+  // available before anyone looked.
+  const checked = opts.shard !== undefined || opts.availability !== undefined || opts.claim !== undefined;
   if (!opts.termsAccepted) {
     return {
       input,
@@ -276,7 +280,9 @@ export function buildClaimViewModel(
       valid: true,
       status: "unclaimed",
       heading: CLAIM_COPY.heading,
-      message: `"${normalizedDomain}" is available. Accept the Terms below, then claim it — it takes a few seconds.`,
+      message: checked
+        ? `"${normalizedDomain}" is available. Accept the Terms below, then claim it — it takes a few seconds.`
+        : `Accept the Terms below, then claim "${normalizedDomain}" — availability is checked when the claim is filed.`,
       nextActionLabel: CLAIM_COPY.submitLabel,
       canSubmit: false,
       signedIn: true,
@@ -291,7 +297,9 @@ export function buildClaimViewModel(
     valid: true,
     status: "unclaimed",
     heading: CLAIM_COPY.heading,
-    message: `"${normalizedDomain}" is available. Claim it now — the register bot usually finishes in 5 to 10 seconds.`,
+    message: checked
+      ? `"${normalizedDomain}" is available. Claim it now — the register bot usually finishes in 5 to 10 seconds.`
+      : `Claim "${normalizedDomain}" now — availability is checked when the claim is filed, and the register bot usually finishes in 5 to 10 seconds.`,
     nextActionLabel: CLAIM_COPY.submitLabel,
     canSubmit: true,
     signedIn: true,

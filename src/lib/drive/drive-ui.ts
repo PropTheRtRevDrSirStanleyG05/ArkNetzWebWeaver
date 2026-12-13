@@ -9,6 +9,7 @@ import { BACKEND_QUOTAS } from "./types.js";
 import type { BackupRecord } from "./backup.js";
 import { BACKUP_KIND_LABELS } from "./backup.js";
 import type { DroppedUpload, UploadProgress, UploadStage } from "./drive.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 
 /** Honest-limits copy (READINESS-PARITY §4). Shown in the Drive view,
  *  not buried in a settings page. */
@@ -407,7 +408,9 @@ async function readEntryFile(entry: FileSystemFileEntryLike): Promise<DroppedFil
   return new Promise<DroppedFileLike>((resolve, reject) => {
     entry.file(
       (file) => resolve(file),
-      (err) => reject(new Error(`could not read dropped file "${entry.fullPath}": ${String(err)}`)),
+      // Hunt 10: String(DOMException) is "NotReadableError: ..." — raw
+      // exception text that reached the upload status line verbatim.
+      (err) => reject(new Error(`could not read dropped file "${entry.fullPath}" — ${friendlyErrorMessage(err instanceof Error ? `${err.name}: ${err.message}` : err, "that file")}`)),
     );
   });
 }
@@ -420,7 +423,7 @@ async function readDirectoryEntries(entry: FileSystemDirectoryEntryLike): Promis
     const batch = await new Promise<FileSystemEntryLike[]>((resolve, reject) => {
       reader.readEntries(
         (entries) => resolve(entries),
-        (err) => reject(new Error(`could not list dropped folder "${entry.fullPath}": ${String(err)}`)),
+        (err) => reject(new Error(`could not list dropped folder "${entry.fullPath}" — ${friendlyErrorMessage(err instanceof Error ? `${err.name}: ${err.message}` : err, "that folder")}`)),
       );
     });
     if (batch.length === 0) break;

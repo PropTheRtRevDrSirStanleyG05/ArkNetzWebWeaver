@@ -15,6 +15,7 @@
 // Licence: MIT. No new dependencies.
 
 import type { NetworkFetch, NetworkRequestInit, NetworkResponse } from "./backends.js";
+import { friendlyErrorMessage } from "../friendly-error.js";
 
 export const WAYBACK_BASE = "https://web.archive.org";
 export const WAYBACK_SAVE_BASE = "https://web.archive.org/save";
@@ -314,8 +315,11 @@ export async function fetchWithWaybackFailover(
     const { snapshot, body, status } = await fetchLatestSnapshot(primaryUrl, fetchFn);
     return { body, fromWayback: true, status, snapshot };
   } catch (waybackError) {
+    // Hunt 10: both reasons route through the friendly helper — a raw
+    // "Failed to fetch" / TypeError used to be embedded verbatim.
+    // Plain-English reasons (HTTP status, no snapshot) pass through.
     throw new Error(
-      `primary fetch failed (${primaryError instanceof Error ? primaryError.message : String(primaryError)}) and Wayback failover failed (${waybackError instanceof Error ? waybackError.message : String(waybackError)}) — no copy of ${primaryUrl} is reachable`,
+      `primary fetch failed (${friendlyErrorMessage(primaryError, "the site")}) and Wayback failover failed (${friendlyErrorMessage(waybackError, "the Wayback Machine")}) — no copy of ${primaryUrl} is reachable`,
     );
   }
 }

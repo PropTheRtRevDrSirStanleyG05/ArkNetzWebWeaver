@@ -64,7 +64,11 @@ export function renderBackendsPanelHtml(deps: BackendsPanelDeps): string {
     const linkedLabel = deps.linked[t.prefix];
     const linkedLine = linkedLabel
       ? `Linked: ${esc(linkedLabel)}`
-      : "Not linked — sign in in Accounts to link it.";
+      : t.prefix === "ipfs"
+        ? // Hunt 10: ipfs has no account to link — telling the user to
+          // sign in in Accounts sent them to a dead end.
+          "No account needed — read through a public gateway."
+        : "Not linked — sign in in Accounts to link it.";
     const uploadLine = t.offered
       ? "Available as an upload target."
       : `Not offered as an upload target — ${esc(t.reason ?? "its terms do not allow this project.")}`;

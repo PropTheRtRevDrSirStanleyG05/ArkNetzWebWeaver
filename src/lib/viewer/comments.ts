@@ -175,7 +175,8 @@ export function canComment(ctx: ModerationContext, thread: CommentThread): GateR
 export function canModerate(ctx: ModerationContext): boolean {
   if (!ctx.viewerLogin) return false;
   if (isMasterUser(ctx.viewerLogin)) return true;
-  if (ctx.viewerLogin === ctx.siteOwner) return true;
+  // GitHub logins are case-insensitive — "Alice" owns alice's site.
+  if (ctx.viewerLogin.toLowerCase() === ctx.siteOwner.toLowerCase()) return true;
   if (ctx.role && can(ctx.role, "comments.moderate")) return true;
   return false;
 }
@@ -246,33 +247,64 @@ export function newComment(
  *     deleted") so their replies keep their place; the renderer shows
  *     the placeholder, never the deleted body. */
 export function buildCommentTree(comments: Comment[]): CommentTreeNode[] {
-  const byId = new Map<string, Comment>();
-  for (const c of comments) byId.set(c.id, c);
   const sorted = [...comments].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-
-  const nodes = new Map<string, CommentTreeNode>();
-  for (const c of sorted) {
-    nodes.set(c.id, { comment: { ...c }, depth: 0, children: [] });
+  // One node per comment (duplicate ids keep both comments; replies
+  // attach to the first comment carrying the id).
+  const nodeList: CommentTreeNode[] = sorted.map((c) => ({ comment: { ...c }, depth: 0, children: [] }));
+  const byId = new Map<string, CommentTreeNode>();
+  for (const node of nodeList) if (!byId.has(node.comment.id)) byId.set(node.comment.id, node);
+  const parentOf = (node: CommentTreeNode): CommentTreeNode | undefined => {
+    const parent = node.comment.parentId ? byId.get(node.comment.parentId) : undefined;
+    return parent === node ? undefined : parent; // self-parent = root
+  };
+  // Hunt 10: a parent cycle (a replies to b, b replies to a — a corrupt
+  // or hand-edited mirror) used to make every comment in the cycle
+  // vanish: none was a root, so none was reachable. Break each cycle
+  // at its earliest comment, which becomes a root; nothing is dropped.
+  const cycleRoots = new Set<CommentTreeNode>();
+  for (const node of nodeList) {
+    const seen = new Map<CommentTreeNode, number>();
+    let cur: CommentTreeNode | undefined = node;
+    while (cur && !seen.has(cur)) {
+      seen.set(cur, seen.size);
+      cur = parentOf(cur);
+    }
+    if (cur) {
+      const cycle = [...seen.keys()].slice(seen.get(cur));
+      const earliest = cycle.reduce((a, b) => (nodeList.indexOf(a) <= nodeList.indexOf(b) ? a : b));
+      cycleRoots.add(earliest);
+    }
   }
-
+  const effectiveParent = (node: CommentTreeNode): CommentTreeNode | undefined =>
+    cycleRoots.has(node) ? undefined : parentOf(node);
+  // Hunt 10: depth from the parent chain, not from processing order —
+  // a reply stamped before its parent (clock skew, mirror rebuild)
+  // used to get depth 1 whatever its real nesting, bypassing the cap.
+  const depthOf = (node: CommentTreeNode): number => {
+    let depth = 0;
+    let cur = effectiveParent(node);
+    while (cur) {
+      depth++;
+      cur = effectiveParent(cur);
+    }
+    return depth;
+  };
   const roots: CommentTreeNode[] = [];
-  for (const c of sorted) {
-    const node = nodes.get(c.id) as CommentTreeNode;
-    const parent = c.parentId ? nodes.get(c.parentId) : undefined;
+  for (const node of nodeList) {
+    const parent = effectiveParent(node);
     if (!parent) {
-      // Root comment, or orphan whose parent is missing — keep it visible.
       node.depth = 0;
       roots.push(node);
       continue;
     }
-    if (parent.depth >= MAX_COMMENT_DEPTH) {
+    const parentDepth = Math.min(depthOf(parent), MAX_COMMENT_DEPTH);
+    if (parentDepth >= MAX_COMMENT_DEPTH) {
       // Depth cap: attach to the depth-4 ancestor as a sibling.
       node.comment = { ...node.comment, flattened: true };
       node.depth = MAX_COMMENT_DEPTH;
-      parent.children.push(node);
-      continue;
+    } else {
+      node.depth = parentDepth + 1;
     }
-    node.depth = parent.depth + 1;
     parent.children.push(node);
   }
   return roots;

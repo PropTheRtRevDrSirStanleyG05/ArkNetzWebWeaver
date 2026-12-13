@@ -80,13 +80,16 @@ export function mirrorStatusView(attempts: MirrorAttempt[]): MirrorStatusView {
     .filter((a) => a.error)
     .map((a) => `${a.uri} (${/failed to fetch|load failed|networkerror/i.test(a.error ?? "") ? "could not be reached" : friendlyErrorMessage(a.error ?? "", "that mirror")})`);
   const ok = attempts.find((a) => !a.error && a.status === 200);
+  // Hunt 10: count attempts that actually failed (error or non-200),
+  // not "every attempt but one" — two 200s used to read "1 failed".
+  const failedCount = attempts.filter((a) => a.error || a.status !== 200).length;
   return {
     tried: attempts.length,
     succeededFrom: ok ? ok.uri : null,
     failed,
     summary: ok
-      ? attempts.length > 1
-        ? `Loaded from ${ok.uri} after ${attempts.length - 1} mirror(s) failed.`
+      ? failedCount > 0
+        ? `Loaded from ${ok.uri} after ${failedCount} mirror(s) failed.`
         : `Loaded from ${ok.uri}.`
       : `All ${attempts.length} mirror(s) failed — trying the Wayback Machine next.`,
   };

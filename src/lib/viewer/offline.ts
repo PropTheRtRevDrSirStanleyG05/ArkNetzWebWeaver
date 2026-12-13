@@ -306,7 +306,13 @@ export function collectMediaRefs(doc: SiteDocument): string[] {
     for (const child of block.items ?? []) visit(child);
     for (const col of block.columns ?? []) for (const child of col) visit(child);
   };
-  for (const b of [...(doc.header ?? []), ...doc.blocks, ...(doc.footer ?? [])]) visit(b);
+  const visitDoc = (d: SiteDocument): void => {
+    for (const b of [...(d.header ?? []), ...d.blocks, ...(d.footer ?? [])]) visit(b);
+    // Hunt 10: sub-pages carry media too — a bundle that skipped them
+    // reported "saved offline" while every sub-page image stayed online.
+    for (const page of Object.values(d.pages ?? {})) visitDoc(page);
+  };
+  visitDoc(doc);
   return refs;
 }
 
@@ -400,6 +406,17 @@ export function openBundle(bytes: Uint8Array): OpenedBundle {
   } catch {
     throw new ArknetzBundleError("manifest_corrupt", "arknetz-manifest.json is not valid JSON — the bundle is corrupt.");
   }
+  // Hunt 10: JSON "null" / "[]" / a manifest with non-array media or
+  // files used to crash with a raw TypeError instead of the promised
+  // ArknetzBundleError plain-English failure.
+  if (
+    typeof manifest !== "object" || manifest === null || Array.isArray(manifest) ||
+    !Array.isArray(manifest.media) || !Array.isArray(manifest.files) ||
+    manifest.media.some((m) => typeof m !== "object" || m === null || typeof m.hotlink !== "string") ||
+    manifest.files.some((f) => typeof f !== "object" || f === null || typeof f.path !== "string")
+  ) {
+    throw new ArknetzBundleError("manifest_corrupt", "arknetz-manifest.json is not a valid bundle manifest — the bundle is corrupt.");
+  }
   if (manifest.format !== BUNDLE_FORMAT) {
     throw new ArknetzBundleError(
       "not_an_arknetz_bundle",
@@ -478,12 +495,17 @@ export function rewriteOfflineDoc(bundle: OpenedBundle, urlMap: Map<string, stri
     if (out.columns) out.columns = out.columns.map((col) => col.map(rewrite));
     return out;
   };
-  return {
-    ...bundle.doc,
-    header: (bundle.doc.header ?? []).map(rewrite),
-    blocks: bundle.doc.blocks.map(rewrite),
-    footer: (bundle.doc.footer ?? []).map(rewrite),
-  };
+  const rewriteDoc = (d: SiteDocument): SiteDocument => ({
+    ...d,
+    header: (d.header ?? []).map(rewrite),
+    blocks: d.blocks.map(rewrite),
+    footer: (d.footer ?? []).map(rewrite),
+    // Hunt 10: rewrite sub-page media too (see collectMediaRefs).
+    ...(d.pages
+      ? { pages: Object.fromEntries(Object.entries(d.pages).map(([slug, page]) => [slug, rewriteDoc(page)])) }
+      : {}),
+  });
+  return rewriteDoc(bundle.doc);
 }
 
 /** Blob URLs for every cached media file in an opened bundle, keyed

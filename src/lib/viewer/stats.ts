@@ -239,8 +239,15 @@ export async function fetchIaPlayCount(
   if (res.status !== 200) {
     return { plays: null, skipped: false, reason: `archive.org returned HTTP ${res.status} for item "${itemId}"` };
   }
-  const body = (await (res.json ? res.json() : JSON.parse(await res.text()))) as { downloads?: number };
-  if (typeof body.downloads !== "number") {
+  let body: { downloads?: number };
+  try {
+    body = (await (res.json ? res.json() : JSON.parse(await res.text()))) as { downloads?: number };
+  } catch {
+    // Hunt 10: a non-JSON IA reply threw a raw SyntaxError at the
+    // caller — the contract is a reason, never a throw.
+    return { plays: null, skipped: false, reason: `archive.org sent an unreadable reply for item "${itemId}" — the play count is unavailable right now.` };
+  }
+  if (typeof body.downloads !== "number" || !Number.isFinite(body.downloads) || body.downloads < 0) {
     return { plays: null, skipped: false, reason: `IA metadata for "${itemId}" has no download count yet.` };
   }
   return { plays: body.downloads, skipped: false };
@@ -295,7 +302,10 @@ export async function dayCounts(store: ViewPingStore, day: string): Promise<Reco
   const all = await store.getAll();
   const out: Record<string, number> = {};
   for (const [key, count] of Object.entries(all)) {
-    const [d, page] = key.split("|");
+    // Split on the FIRST "|" only — a page name may contain one.
+    const sep = key.indexOf("|");
+    const d = sep >= 0 ? key.slice(0, sep) : key;
+    const page = sep >= 0 ? key.slice(sep + 1) : "";
     if (d === day && page) out[page] = count;
   }
   return out;
@@ -318,10 +328,20 @@ export function parseViewPing(body: string): { day: string; counts: Record<strin
   if (!m) return null;
   const counts: Record<string, number> = {};
   for (const part of (m[2] ?? "").split(",")) {
-    const [page, n] = part.trim().split(":");
-    const count = Number(n);
-    if (page && Number.isFinite(count) && count > 0) counts[page] = count;
+    const trimmed = part.trim();
+    const sep = trimmed.lastIndexOf(":");
+    if (sep <= 0) continue;
+    const page = trimmed.slice(0, sep).trim();
+    const count = Number(trimmed.slice(sep + 1));
+    // Hunt 10: whole views only (a fractional count is a malformed or
+    // forged ping), and a repeated page sums instead of overwriting.
+    if (page && Number.isInteger(count) && count > 0) {
+      counts[page] = (counts[page] ?? 0) + count;
+    }
   }
+  // A ping with no usable counts tallies nothing — returning it made
+  // the rollup delete the issue as if it had been counted.
+  if (Object.keys(counts).length === 0) return null;
   return { day: m[1]!, counts };
 }
 
