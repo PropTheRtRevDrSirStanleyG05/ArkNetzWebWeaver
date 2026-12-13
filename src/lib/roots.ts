@@ -137,7 +137,10 @@ export function parseRootRegistry(raw: unknown): RootRegistry {
 }
 
 /** Validate a whole roots list; throws with the exact reason. Exactly
- *  one root must be primary; ids and repos must be unique. */
+ *  one root must be primary; ids and repos must be unique. The flagged
+ *  primary is normalised to the front: the resolver treats roots[0] as
+ *  primary, so a hand-edited stored list with the primary elsewhere
+ *  must not diverge from primaryRoot(). Peer order is otherwise kept. */
 export function parseRootList(raw: unknown): RootRegistryList {
   if (typeof raw !== "object" || raw === null) {
     throw new Error("root registry list is not an object");
@@ -168,7 +171,9 @@ export function parseRootList(raw: unknown): RootRegistryList {
     ids.add(r.id);
     repos.add(r.repo.toLowerCase());
   }
-  return { version: "1", roots };
+  const primary = primaries[0] as RootRegistry;
+  const ordered = [primary, ...roots.filter((r) => r !== primary)];
+  return { version: "1", roots: ordered };
 }
 
 /**

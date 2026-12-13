@@ -109,6 +109,23 @@ test("parseRootList rejects two primaries, zero primaries, dup ids/repos, bad ur
   assert.equal(parseRootList(good).roots.length, 1);
 });
 
+test("parseRootList normalises a hand-edited list to primary-first", () => {
+  // The resolver treats roots[0] as primary; a stored list whose flagged
+  // primary sits elsewhere must come back primary-first, peer order kept,
+  // so roots[0] and primaryRoot() can never disagree.
+  const peer = { ...defaultRootRegistry(), id: "peer", repo: ALT_REPO, primary: false };
+  const peer2 = { ...defaultRootRegistry(), id: "peer2", repo: "community/alt-root-2", primary: false };
+  const handEdited: RootRegistryList = {
+    version: "1",
+    roots: [peer, defaultRootRegistry(), peer2],
+  };
+  const parsed = parseRootList(handEdited);
+  assert.equal(parsed.roots[0]?.id, "stanbeyond-main");
+  assert.equal(parsed.roots[0]?.primary, true);
+  assert.deepEqual(parsed.roots.map((r) => r.id), ["stanbeyond-main", "peer", "peer2"]);
+  assert.equal(primaryRoot(parsed).id, parsed.roots[0]?.id);
+});
+
 // --- migration ----------------------------------------------------------
 
 test("migrateRootList: nothing stored -> default list, migrated", () => {
