@@ -27,6 +27,7 @@ import {
   snapshotDisplayDate,
 } from "./network/wayback.js";
 import { decompressJson } from "./zstd.js";
+import { friendlyErrorMessage } from "./friendly-error.js";
 import type { ProtocolManifest, RegistryEntry, SiteDocument } from "./types.js";
 import {
   DEFAULT_DIRECTORY_CATEGORIES,
@@ -429,7 +430,7 @@ export class RegistryResolver {
     } catch (err) {
       return {
         status: "unreachable",
-        detail: err instanceof Error ? err.message : String(err),
+        detail: friendlyErrorMessage(err, `the ${root.label} registry`),
       };
     }
     let shard: Map<string, RegistryEntry>;
@@ -438,7 +439,7 @@ export class RegistryResolver {
         shard = parseRegistryShard(await decompressJson(bytes));
       } catch (err) {
         throw corrupt(
-          `the shard for ${domain} downloads but does not decompress/parse (${err instanceof Error ? err.message : String(err)})`,
+          `the shard for ${domain} downloads but does not decompress/parse (${friendlyErrorMessage(err, "that registry shard")})`,
         );
       }
     } else {
@@ -453,13 +454,16 @@ export class RegistryResolver {
         // domain — a miss, not an error. Any other fetch failure is
         // "unreachable" so the caller can try the next root.
         if (/HTTP 404/.test(msg)) return { status: "miss" };
-        return { status: "unreachable", detail: msg };
+        return {
+          status: "unreachable",
+          detail: friendlyErrorMessage(err, `the ${root.label} registry`),
+        };
       }
       try {
         shard = parseRegistryShard(JSON.parse(res.body));
       } catch (err) {
         throw corrupt(
-          `the shard for ${domain} downloads but does not parse (${err instanceof Error ? err.message : String(err)})`,
+          `the shard for ${domain} downloads but does not parse (${friendlyErrorMessage(err, "that registry shard")})`,
         );
       }
     }
@@ -519,7 +523,7 @@ export class RegistryResolver {
           rootRepo: "",
           kind: "wayback",
           outcome: "wayback-miss",
-          detail: `CDX lookup for ${url} failed: ${err instanceof Error ? err.message : String(err)}`,
+          detail: `CDX lookup for ${url} failed: ${friendlyErrorMessage(err, "archive.org")}`,
         });
         continue;
       }
@@ -598,7 +602,7 @@ export class RegistryResolver {
             rootRepo: "",
             kind: "wayback",
             outcome: "corrupt",
-            detail: err.message,
+            detail: friendlyErrorMessage(err, "the archived registry"),
           });
           throw err;
         }
@@ -607,7 +611,7 @@ export class RegistryResolver {
           rootRepo: "",
           kind: "wayback",
           outcome: "wayback-miss",
-          detail: `snapshot ${snapshot.timestamp} of ${url} could not be read: ${err instanceof Error ? err.message : String(err)}`,
+          detail: `snapshot ${snapshot.timestamp} of ${url} could not be read: ${friendlyErrorMessage(err, "archive.org")}`,
         });
         continue;
       }
@@ -694,7 +698,7 @@ export class RegistryResolver {
             root,
             "manifest",
             "skipped-unreachable",
-            err instanceof Error ? err.message : String(err),
+            friendlyErrorMessage(err, `the ${root.label} registry`),
           );
           continue;
         }
@@ -741,7 +745,7 @@ export class RegistryResolver {
         lookup = await this.lookupShardInRoot(root, manifest, domain, shardHex);
       } catch (err) {
         if (err instanceof CorruptShardError) {
-          push(root, "shard", "corrupt", err.message);
+          push(root, "shard", "corrupt", friendlyErrorMessage(err, `the ${root.label} registry`));
           // A corrupt shard is a loud failure, not a quiet peer answer.
           // Before a winner exists it throws and no peer is consulted.
           // During the conflict scan the winner already stands, so a

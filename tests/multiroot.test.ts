@@ -509,6 +509,39 @@ test("unreachable peer manifest is skipped; the next peer is tried", async () =>
   );
 });
 
+test("attempt details never carry raw exception text (hunt 10 S1)", async () => {
+  // The reader renders attempt detail verbatim in "Resolution details",
+  // so every recorded detail must already be plain copy. The unreachable
+  // peer's manifest 404s into a JSON SyntaxError internally — that raw
+  // shape must not survive into the attempt list.
+  const domain = "third-only.edu";
+  const entry = await entryFor(domain, "gh:carol/arknetz-site-third-only-edu", "carol");
+  const { resolver } = await buildResolver(
+    [
+      { root: PRIMARY, shard: {} },
+      { root: PEER, manifest: null },
+      { root: PEER2, shard: { [domain]: entry } },
+    ],
+    domain,
+  );
+  const res = await resolver.resolveDetailed(domain);
+  const skipped = res.attempts.find(
+    (a) => a.rootId === "community-alt-root" && a.outcome === "skipped-unreachable",
+  );
+  assert.ok(skipped, JSON.stringify(res.attempts));
+  assert.ok(skipped.detail, "skipped attempt carries a plain-words detail");
+  assert.doesNotMatch(skipped.detail, /SyntaxError|Unexpected token|Failed to fetch|TypeError/);
+  // Plain copy either way: the fetcher's composed "fetch … failed with
+  // HTTP 404" for a 404, or the friendly network sentence for a real
+  // connection failure — never a raw exception shape.
+  assert.match(skipped.detail, /Couldn't reach|Something went wrong|failed with HTTP/);
+  for (const a of res.attempts) {
+    if (a.detail) {
+      assert.doesNotMatch(a.detail, /SyntaxError|Unexpected token|Failed to fetch|TypeError/, a.detail);
+    }
+  }
+});
+
 test("peer manifest without rootId is rejected", async () => {
   const domain = "noid-only.edu";
   const entry = await entryFor(domain, "gh:carol/arknetz-site-noid-only-edu", "carol");
