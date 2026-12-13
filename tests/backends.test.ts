@@ -338,7 +338,7 @@ test("readWithMirrors tries mirrors in order and reports every attempt", async (
   assert.equal(seen.length, 2);
 });
 
-test("readWithMirrors fails only when every mirror fails, naming the last error", async () => {
+test("readWithMirrors fails only when every mirror fails, with plain copy (hunt 10)", async () => {
   const { fetchFn } = mockFetch(() => ({ status: 503, body: "down" }));
   await assert.rejects(
     () =>
@@ -346,7 +346,7 @@ test("readWithMirrors fails only when every mirror fails, naming the last error"
         ["gh:alice/site/site.json.zst", "gl:alice/site/site.json.zst"],
         fetchFn,
       ),
-    /all 2 mirror\(s\) failed.*HTTP 503/,
+    /Could not load gh:alice\/site\/site\.json\.zst from any of its 2 mirrors/,
   );
 });
 

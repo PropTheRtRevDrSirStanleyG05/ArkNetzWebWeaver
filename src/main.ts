@@ -52,7 +52,11 @@ import { EditorUI } from "./lib/editor-ui.js";
 import type { SiteDocument } from "./lib/types.js";
 import { createArkNetzApp } from "./lib/app.js";
 import type { ArkNetzApp } from "./lib/app.js";
-import { buildMailFromDraft } from "./lib/mail/compose.js";
+import { buildMailFromDraft, planMailSend } from "./lib/mail/compose.js";
+import type { MailSendPlan } from "./lib/mail/compose.js";
+import { buildLargeListOutbox, loadMailListStore, outboxPayloadRef } from "./lib/mail/lists.js";
+import { createGithubOutboxPayloadStore } from "./lib/mail/delivery.js";
+import type { GithubApiFetch } from "./lib/mail/delivery.js";
 import type { MailDraft } from "./lib/mail/compose.js";
 import type { MailAddress, MailKeypair } from "./lib/mail/types.js";
 import type { VaultManager } from "./lib/drive/drive.js";
@@ -373,6 +377,14 @@ async function renderCurrent(): Promise<void> {
         loaded,
         rootList.roots[0]?.id ?? "stanbeyond-main",
       );
+      // Hunt 10: the registration resolved live but the site repo is
+      // gone, so the page itself came from a Wayback snapshot. Label
+      // it as an archived copy — never present it as the live site.
+      // (When the registration itself came from the archive, the
+      // resolution note above already carries that label.)
+      if (loaded.siteSnapshot && loaded.viaKind !== "wayback") {
+        resolutionNote += `<p class="an-note">Archived copy — the live site could not be reached, so this page was restored from a Wayback Machine snapshot dated ${loaded.siteSnapshot.displayDate}. This is not the live site.</p>`;
+      }
     }
     const page = sitePageForPath(site, parsed.path);
     currentDoc = cloneDoc(page);
@@ -524,13 +536,50 @@ function syncP2PShell(): void {
   host.start();
 }
 
+/** Plan a mail send against the recipient domains' mailing lists
+ *  (hunt 10): load each domain's mail_lists file from its site repo
+ *  (public raw reads through the cached fetcher) and expand any list
+ *  address in To/CC/BCC. Used by both the compose preview and the
+ *  send itself, so what the panel shows is what the send does. */
+async function planMailSendForDraft(draft: MailDraft): Promise<MailSendPlan> {
+  const domains = [...draft.to, ...draft.cc, ...draft.bcc]
+    .map((a) => a.split("@")[1] ?? "")
+    .filter((d) => d.length > 0);
+  const store = await loadMailListStore(
+    domains,
+    async (domain) => (await resolver.resolve(domain)).backend,
+    {
+      fetchBytes: async (url) => {
+        try {
+          return (await fetcher.fetchBytes(url)).bytes;
+        } catch {
+          return null;
+        }
+      },
+      fetchText: async (url) => {
+        try {
+          return (await fetcher.fetch(url)).body;
+        } catch {
+          return null;
+        }
+      },
+    },
+  );
+  return planMailSend(draft, store);
+}
+
 /** Send a sealed protocol-mail draft (the mail panel's Send button).
- *  P2P first, GitHub inbox fallback — the host seals once and
- *  delivers per recipient. When the host cannot send (no identity
- *  configured — e.g. the keypair predates this session's sign-in),
- *  the shell seals the same draft itself and delivers straight to
- *  each recipient's GitHub inbox, so a send never fails for a P2P
- *  reason. Not signed in → exact refusal, zero GitHub calls. */
+ *  Mailing-list addresses expand first (hunt 10): an unknown list
+ *  refuses plainly and the draft is kept; a large expanded list
+ *  stores the sealed payload once in the sender's mail-outbox repo
+ *  and delivers one pointer per inbox; anything else keeps the
+ *  existing path — P2P first, GitHub inbox fallback, the host seals
+ *  once and delivers per recipient. When the host cannot send (no
+ *  identity configured — e.g. the keypair predates this session's
+ *  sign-in), the shell seals the same draft itself and delivers
+ *  straight to each recipient's GitHub inbox, so a send never fails
+ *  for a P2P reason. Not signed in → exact refusal, zero GitHub
+ *  calls. Every failure message goes through friendlyErrorMessage. */
 async function sendProtocolMail(
   draft: MailDraft,
   keypair: MailKeypair,
@@ -540,14 +589,73 @@ async function sendProtocolMail(
     return { ok: false, message: "Sign in with GitHub first to send mail." };
   }
   const host = app.p2pHost;
+  let plan: MailSendPlan;
   try {
-    const result = await host.sendDraft(draft, keypair);
+    plan = await planMailSendForDraft(draft);
+  } catch (err) {
+    return { ok: false, message: friendlyErrorMessage(err, "mail delivery") };
+  }
+  if (plan.kind === "unknown-lists") {
+    return { ok: false, message: plan.previewCopy ?? "That mailing list could not be found — the message was not sent." };
+  }
+  const sendDraft = plan.draft;
+  const expansionNote =
+    plan.expansions.length > 0
+      ? ` ${plan.expansions.map((e) => e.list).join(", ")} expanded to ${plan.recipientCount} ${plan.recipientCount === 1 ? "person" : "people"} in total.`
+      : "";
+  if (plan.kind === "large") {
+    try {
+      const envelope = await buildMailFromDraft(sendDraft, keypair, (address) =>
+        host.resolveContact(address).then((entry) => entry ?? undefined),
+      );
+      const githubUsers = new Map<string, string>();
+      for (const address of plan.recipients) {
+        const contact = await host.resolveContact(address);
+        let githubUser = contact?.githubUser;
+        if (!githubUser) {
+          try {
+            githubUser = (await resolver.resolve(address.split("@")[1] as string)).owner;
+          } catch {
+            githubUser = undefined;
+          }
+        }
+        if (!githubUser) {
+          return {
+            ok: false,
+            message: `We could not find a GitHub inbox for ${address} — the message was not sent, and your draft is saved.`,
+          };
+        }
+        githubUsers.set(address, githubUser);
+      }
+      const outbox = await buildLargeListOutbox(
+        envelope,
+        outboxPayloadRef(githubLogin, envelope.messageId),
+        plan.recipients,
+      );
+      const apiFetch = ((...args: [input: RequestInfo | URL, init?: RequestInit]) =>
+        globalThis.fetch(...args)) as unknown as GithubApiFetch;
+      await app.mailDelivery.deliverLargeList(
+        outbox,
+        (address) => githubUsers.get(address),
+        githubToken,
+        createGithubOutboxPayloadStore(apiFetch, githubLogin, githubToken),
+      );
+      return {
+        ok: true,
+        message: `Sent to ${plan.recipientCount} people.${expansionNote} The encrypted message was stored once in your mail-outbox repo and each person got a small pointer to it in their GitHub inbox.`,
+      };
+    } catch (err) {
+      return { ok: false, message: friendlyErrorMessage(err, "mail delivery") };
+    }
+  }
+  try {
+    const result = await host.sendDraft(sendDraft, keypair);
     const viaP2p = result.p2p.length;
     const viaGithub = result.github.length;
     const parts: string[] = [];
     if (viaP2p) parts.push(`${viaP2p} delivered direct over P2P`);
     if (viaGithub) parts.push(`${viaGithub} delivered to the GitHub inbox`);
-    return { ok: true, message: `Sent. ${parts.join("; ") || "No recipients?"}.` };
+    return { ok: true, message: `Sent.${expansionNote} ${parts.join("; ") || "No recipients?"}.` };
   } catch (err) {
     // The host path needs identity; fall back to the plain GitHub
     // inbox delivery with the same sealed envelope.
@@ -556,18 +664,18 @@ async function sendProtocolMail(
     }
   }
   try {
-    const envelope = await buildMailFromDraft(draft, keypair, (address) =>
+    const envelope = await buildMailFromDraft(sendDraft, keypair, (address) =>
       host.resolveContact(address).then((entry) => entry ?? undefined),
     );
     const sent: string[] = [];
-    for (const address of [...draft.to, ...draft.cc, ...draft.bcc]) {
+    for (const address of [...sendDraft.to, ...sendDraft.cc, ...sendDraft.bcc]) {
       const contact = await host.resolveContact(address);
       const githubUser =
         contact?.githubUser ?? (await resolver.resolve(address.split("@")[1] as string)).owner;
       await app.mailDelivery.deliver(envelope, githubUser, githubToken);
       sent.push(address);
     }
-    return { ok: true, message: `Sent to the GitHub inbox (${sent.length} recipient${sent.length === 1 ? "" : "s"}) — P2P was not available for this send.` };
+    return { ok: true, message: `Sent to the GitHub inbox (${sent.length} recipient${sent.length === 1 ? "" : "s"}).${expansionNote} P2P was not available for this send.` };
   } catch (err) {
     return { ok: false, message: friendlyErrorMessage(err, "mail delivery") };
   }
@@ -1104,6 +1212,7 @@ async function init(): Promise<void> {
       rootList = next;
     },
     onSendMail: (draft, keypair) => sendProtocolMail(draft, keypair),
+    onPreviewMailRecipients: async (draft) => (await planMailSendForDraft(draft)).previewCopy,
     onMailKeypair: (keypair, address) => {
       mailKeypair = keypair;
       mailAddress = address;

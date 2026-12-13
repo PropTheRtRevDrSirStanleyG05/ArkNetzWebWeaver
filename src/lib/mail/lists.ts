@@ -13,6 +13,8 @@
 // anything itself — delivery.ts (MailDelivery.deliverLargeList) does
 // the storing + delivering, through the injected fetch/store.
 
+import { RAW_GITHUB_BASE } from "../config.js";
+import { decompressJson } from "../zstd.js";
 import { addressFingerprint, openMail } from "./crypto.js";
 import { sha256Hex } from "./delivery.js";
 import {
@@ -321,4 +323,104 @@ export async function openPointerMail(
     );
   }
   return openMail(envelope, recipientAddress, recipientPrivateKey);
+}
+
+// --- loading lists for compose/send (hunt 10) ----------------------------
+
+/** Raw URLs of a domain's mail_lists file in its site repo
+ *  (backend "gh:<owner>/<repo>"), .zst first like every other
+ *  protocol file. Null when the backend is not a gh: repo. */
+export function mailListsUrls(backend: string): { zstUrl: string; plainUrl: string } | null {
+  const m = /^gh:([^/]+)\/([^/]+)$/.exec(backend);
+  if (!m) return null;
+  const plainUrl = `${RAW_GITHUB_BASE}/${m[1]}/${m[2]}/main/mail_lists.json`;
+  return { zstUrl: plainUrl.replace(/\.json$/, ".json.zst"), plainUrl };
+}
+
+/** Injected reads for loadMailListStore (the shell passes its cached
+ *  fetcher; tests pass mocks). Null = not there / not readable. */
+export interface MailListsIo {
+  fetchBytes(url: string): Promise<Uint8Array | null>;
+  fetchText(url: string): Promise<string | null>;
+}
+
+/** Load the mailing lists for the given recipient domains into one
+ *  store, so compose can expand list addresses at send time. Each
+ *  domain's lists come from its own site repo's mail_lists.json.zst
+ *  (plain mail_lists.json on 404), resolved through the registry by
+ *  the caller. A domain that cannot be resolved or has no lists file
+ *  contributes no lists — that must never break direct mail to a
+ *  person at that domain; a list-looking address there is then
+ *  reported as an unknown list by the send plan instead of being
+ *  silently dropped. A site repo can only define lists for its own
+ *  domain: entries naming another domain are ignored, so one site
+ *  cannot hijack another domain's list address. */
+export async function loadMailListStore(
+  domains: string[],
+  resolveBackend: (domain: string) => Promise<string>,
+  io: MailListsIo,
+): Promise<MailListStore> {
+  const store = new MailListStore();
+  for (const domain of [...new Set(domains.map((d) => d.toLowerCase()))]) {
+    try {
+      const urls = mailListsUrls(await resolveBackend(domain));
+      if (!urls) continue;
+      let lists: MailingList[] | null = null;
+      const bytes = await io.fetchBytes(urls.zstUrl).catch(() => null);
+      if (bytes) {
+        lists = parseMailLists(await decompressJson(bytes));
+      } else {
+        const text = await io.fetchText(urls.plainUrl).catch(() => null);
+        if (text) lists = parseMailLists(JSON.parse(text));
+      }
+      for (const list of lists ?? []) {
+        if (list.address.toLowerCase().endsWith(`@${domain}`)) store.add(list);
+      }
+    } catch {
+      // No lists known for this domain (see above).
+    }
+  }
+  return store;
+}
+
+/** The public raw URL a large-list payload is fetched from, for a
+ *  payloadRef of the form "gh:<user>/mail-outbox#<messageId>" (see
+ *  outboxPayloadRef). The sender's payload store writes exactly this
+ *  path (delivery.createGithubOutboxPayloadStore). Null when the ref
+ *  is not in that form. */
+export function outboxPayloadUrl(payloadRef: string): string | null {
+  const m = /^gh:([^/]+)\/mail-outbox#(.+)$/.exec(payloadRef);
+  if (!m) return null;
+  return `${RAW_GITHUB_BASE}/${m[1]}/mail-outbox/main/outbox/${encodeURIComponent(m[2] as string)}.json`;
+}
+
+/** Turn a pointer delivery + its fetched payload back into the sealed
+ *  envelope, for the inbox: the delivery must be addressed to this
+ *  recipient and the payload must verify against the pointer (size +
+ *  SHA-256 + messageId) before the envelope is trusted. Decryption
+ *  stays with the inbox's normal open path — this only unwraps the
+ *  pointer, it never decrypts. */
+export async function envelopeFromPointerDelivery(
+  delivery: PointerDelivery,
+  payloadJson: string,
+  recipientAddress: MailAddress,
+): Promise<EncryptedMailEnvelope> {
+  if (delivery.recipient.toLowerCase() !== recipientAddress.toLowerCase()) {
+    throw new Error(
+      `pointer delivery is not addressed to ${recipientAddress} (it is for ${delivery.recipient})`,
+    );
+  }
+  await verifyPointerPayload(delivery.pointer, payloadJson);
+  let envelope: EncryptedMailEnvelope;
+  try {
+    envelope = JSON.parse(payloadJson) as EncryptedMailEnvelope;
+  } catch {
+    throw new Error("stored mail payload is not valid JSON — refusing it");
+  }
+  if (envelope.messageId !== delivery.pointer.messageId) {
+    throw new Error(
+      "stored mail payload messageId does not match the pointer — refusing it",
+    );
+  }
+  return envelope;
 }

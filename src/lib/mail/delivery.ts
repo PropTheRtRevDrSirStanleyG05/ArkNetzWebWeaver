@@ -422,3 +422,101 @@ export class MailDelivery {
     return { pulled, skipped };
   }
 }
+
+/** The sender's large-list payload store (hunt 10): writes the sealed
+ *  payload ONCE to the sender's own public `mail-outbox` repo at
+ *  outbox/<messageId>.json via the GitHub Contents API, creating the
+ *  repo on first use. Public because recipients fetch the payload by
+ *  raw URL (lists.outboxPayloadUrl); the payload is the sealed
+ *  envelope, so only recipients can open it. Idempotent for the same
+ *  payloadRef + payloadJson: a retry after a mid-send failure finds
+ *  the existing file and rewrites the identical bytes (with its SHA,
+ *  as the Contents API requires for updates). Uses the sender's own
+ *  token only — requireOwnMailToken, like every other mail write. */
+export function createGithubOutboxPayloadStore(
+  fetchFn: GithubApiFetch,
+  senderGithubUser: string,
+  senderToken: string,
+): LargeListPayloadStore {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${senderToken}`,
+    "User-Agent": "ArkNetzWebWeaver/1.0",
+  };
+  const call = async (
+    method: string,
+    url: string,
+    body?: unknown,
+  ): Promise<{ status: number; json: unknown }> => {
+    const res = await fetchFn(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text().catch(() => "");
+    let json: unknown = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json };
+  };
+  return {
+    async store(payloadRef: string, payloadJson: string): Promise<void> {
+      requireOwnMailToken(senderToken, "store a large-list payload");
+      const m = /^gh:([^/]+)\/mail-outbox#(.+)$/.exec(payloadRef);
+      if (!m || (m[1] as string).toLowerCase() !== senderGithubUser.toLowerCase()) {
+        throw new Error(
+          `large-list payload must be stored in your own mail-outbox repo, not ${payloadRef}`,
+        );
+      }
+      const messageId = m[2] as string;
+      const path = `outbox/${messageId}.json`;
+      const contentsUrl = `${GITHUB_API_BASE}/repos/${senderGithubUser}/mail-outbox/contents/${path}`;
+      const content = btoa(
+        [...new TextEncoder().encode(payloadJson)]
+          .map((b) => String.fromCharCode(b))
+          .join(""),
+      );
+      const put = async (sha?: string): Promise<number> => {
+        const { status } = await call("PUT", contentsUrl, {
+          message: `ArkNetz mail payload ${messageId}`,
+          content,
+          ...(sha ? { sha } : {}),
+        });
+        return status;
+      };
+      let status = await put();
+      if (status === 404) {
+        // No mail-outbox repo yet: create it (public — recipients read
+        // the sealed payload by raw URL), then write again.
+        const created = await call("POST", `${GITHUB_API_BASE}/user/repos`, {
+          name: "mail-outbox",
+          private: false,
+          auto_init: true,
+          description:
+            "ArkNetzWebWeaver large-list mail payloads (sealed/encrypted; only recipients can open them)",
+        });
+        if (created.status < 200 || created.status >= 300) {
+          throw new Error(
+            `GitHub could not create your mail-outbox repo (HTTP ${created.status}) — the large-list message was not sent.`,
+          );
+        }
+        status = await put();
+      }
+      if (status === 422) {
+        // The file already exists (a retry): fetch its SHA and rewrite
+        // the identical bytes.
+        const existing = await call("GET", contentsUrl);
+        const sha = (existing.json as Record<string, unknown> | null)?.sha;
+        if (typeof sha === "string") status = await put(sha);
+      }
+      if (status < 200 || status >= 300) {
+        throw new Error(
+          `GitHub could not store the large-list payload in your mail-outbox repo (HTTP ${status}) — the message was not sent.`,
+        );
+      }
+    },
+  };
+}

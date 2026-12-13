@@ -780,11 +780,29 @@ export interface MirrorReadResult {
   attempts: MirrorAttempt[];
 }
 
+/** Every mirror failed. The message is plain copy safe for a status
+ *  line as-is (hunt 10): it never embeds a raw lastError.message, so
+ *  no caller can leak a bare exception into the UI by rendering it —
+ *  friendlyErrorMessage passes it through unchanged. The raw
+ *  per-mirror diagnostics stay in `attempts`, where the one renderer
+ *  (backends-ui.mirrorStatusView) already routes them through
+ *  friendlyErrorMessage. */
+export class MirrorReadError extends Error {
+  constructor(
+    message: string,
+    public readonly attempts: MirrorAttempt[],
+  ) {
+    super(message);
+    this.name = "MirrorReadError";
+  }
+}
+
 /**
  * Try URIs in order until one reads successfully. A failure is any
  * thrown error, a timeout, or a non-200 status. Each mirror gets its own
  * per-mirror timeout (default 5000 ms); the whole call fails only when
- * every mirror has failed, with the last error in the message.
+ * every mirror has failed, throwing MirrorReadError (plain message,
+ * attempts attached).
  */
 export async function readWithMirrors(
   uris: string[],
@@ -794,7 +812,6 @@ export async function readWithMirrors(
   if (uris.length === 0) throw new Error("readWithMirrors needs at least one URI");
   const timeoutMs = opts?.perMirrorTimeoutMs ?? 5000;
   const attempts: MirrorAttempt[] = [];
-  let lastError: unknown = null;
   for (const uri of uris) {
     const started = Date.now();
     const url = backendFor(uri).readUrl(uri);
@@ -805,7 +822,6 @@ export async function readWithMirrors(
       attempts.push({ uri, url, status: result.status, ms: Date.now() - started });
       return { result, uri, attempts };
     } catch (err) {
-      lastError = err;
       attempts.push({
         uri,
         url,
@@ -815,8 +831,9 @@ export async function readWithMirrors(
       });
     }
   }
-  throw new Error(
-    `all ${uris.length} mirror(s) failed for ${uris[0]}: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+  throw new MirrorReadError(
+    `Could not load ${uris[0]} from any of its ${uris.length} mirror${uris.length === 1 ? "" : "s"} — check your connection and try again.`,
+    attempts,
   );
 }
 

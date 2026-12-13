@@ -20,6 +20,8 @@ import { assertRawReadUrl, CachedFetcher } from "./cache.js";
 import { DEFAULT_ROOT_ID, defaultRootRegistry, type RootRegistry } from "./roots.js";
 import type { NetworkFetch } from "./network/backends.js";
 import {
+  WAYBACK_BASE,
+  fetchWithWaybackFailover,
   latestSnapshot,
   listSnapshots,
   snapshotDisplayDate,
@@ -319,6 +321,13 @@ export interface ResolvedEntry {
 
 export interface LoadedSite extends ResolvedEntry {
   site: SiteDocument;
+  /** Present only when the site document itself came from a Wayback
+   *  Machine snapshot because every live backend failed (hunt 10,
+   *  site-doc-level failover): the registration may be live, but the
+   *  site repo is deleted/unreachable, so the reader must label the
+   *  page as an archived copy with this snapshot date — never as the
+   *  live site. Absent when the live site loaded. */
+  siteSnapshot?: { timestamp: string; displayDate: string; url: string };
 }
 
 /** A shard that downloaded but is unusable: it fails to decompress or
@@ -818,39 +827,102 @@ export class RegistryResolver {
   }
 
   /** Resolve + fetch the site document, trying mirrors in order.
-   *  Tries site.json.zst first, plain site.json on 404, per backend. */
+   *  Tries site.json.zst first, plain site.json on 404, per backend.
+   *  Only when every live backend genuinely fails does the site-doc
+   *  Wayback failover run (hunt 10): a domain can resolve — even from
+   *  an archived shard — while its site repo is deleted, and then the
+   *  archived site document is served instead of a dead end. The
+   *  archive never masks a live site: it is consulted last, after the
+   *  live fetches have all failed. */
   async loadSite(domain: string): Promise<SiteDocument> {
     const entry = await this.resolve(domain);
-    return this.loadSiteFromEntry(entry);
+    return (await this.loadSiteFromEntry(entry)).site;
   }
 
   /** loadSite with the resolution story attached (which root answered,
-   *  attempts, conflicts) for the reader's attribution + diagnostics. */
+   *  attempts, conflicts) for the reader's attribution + diagnostics.
+   *  When the site document came from the archive, `siteSnapshot`
+   *  carries the snapshot so the reader labels it as an archived copy. */
   async loadSiteDetailed(domain: string): Promise<LoadedSite> {
     const resolved = await this.resolveDetailed(domain);
-    const site = await this.loadSiteFromEntry(resolved.entry);
-    return { ...resolved, site };
+    const { site, siteSnapshot } = await this.loadSiteFromEntry(resolved.entry);
+    return { ...resolved, site, ...(siteSnapshot ? { siteSnapshot } : {}) };
   }
 
-  private async loadSiteFromEntry(entry: RegistryEntry): Promise<SiteDocument> {
+  private async loadSiteFromEntry(
+    entry: RegistryEntry,
+  ): Promise<{ site: SiteDocument; siteSnapshot?: LoadedSite["siteSnapshot"] }> {
     const backends = [entry.backend, ...(entry.mirrors ?? [])];
-    let lastError: unknown = null;
     for (const backend of backends) {
       try {
         const zstUrl = siteZstUrl({ ...entry, backend });
         assertRawReadUrl(zstUrl);
         const zst = await this.fetcher.fetchBytes(zstUrl);
-        if (zst.bytes) return parseSiteDocument(await decompressJson(zst.bytes));
+        if (zst.bytes) {
+          return { site: parseSiteDocument(await decompressJson(zst.bytes)) };
+        }
         const url = siteRawUrl({ ...entry, backend });
         assertRawReadUrl(url);
         const res = await this.fetcher.fetch(url);
-        return parseSiteDocument(JSON.parse(res.body));
-      } catch (err) {
-        lastError = err;
+        return { site: parseSiteDocument(JSON.parse(res.body)) };
+      } catch {
+        // This backend failed; try the next mirror, then the archive.
+      }
+    }
+    // Every live backend failed. Site-doc-level Wayback failover
+    // (hunt 10): fetchWithWaybackFailover re-checks the primary URL
+    // and, on failure, serves the latest preserved snapshot. The
+    // .zst form is tried before the plain form, per backend, matching
+    // the live order. A snapshot body is text, which mangles .zst
+    // bytes, so an archived .zst is re-fetched as bytes from the
+    // snapshot's id_ URL (the same pattern as the shard tail above)
+    // and decompressed from those bytes.
+    const failoverFetch: NetworkFetch = (url, init) =>
+      url.startsWith(WAYBACK_BASE) && this.waybackFetchOpt
+        ? this.waybackFetchOpt(url, init)
+        : this.adapterWaybackFetch(url);
+    for (const backend of backends) {
+      const targets: Array<{ url: string; zst: boolean }> = [
+        { url: siteZstUrl({ ...entry, backend }), zst: true },
+        { url: siteRawUrl({ ...entry, backend }), zst: false },
+      ];
+      for (const { url, zst } of targets) {
+        try {
+          assertRawReadUrl(url);
+          const result = await fetchWithWaybackFailover(url, failoverFetch);
+          if (!result.fromWayback) {
+            // The primary answered after all (e.g. a cached plain
+            // copy). Only the plain form is usable as text; the live
+            // .zst bytes path above already had its chance.
+            if (!zst) return { site: parseSiteDocument(JSON.parse(result.body)) };
+            continue;
+          }
+          const snapshot = result.snapshot;
+          if (!snapshot) continue;
+          let site: SiteDocument;
+          if (zst) {
+            const { bytes } = await this.fetcher.fetchBytes(snapshot.idUrl);
+            if (!bytes) continue;
+            site = parseSiteDocument(await decompressJson(bytes));
+          } else {
+            site = parseSiteDocument(JSON.parse(result.body));
+          }
+          if (site.domain.toLowerCase() !== entry.domain.toLowerCase()) continue;
+          return {
+            site,
+            siteSnapshot: {
+              timestamp: snapshot.timestamp,
+              displayDate: snapshotDisplayDate(snapshot),
+              url: snapshot.waybackUrl,
+            },
+          };
+        } catch {
+          // No usable archived copy for this form/backend; keep trying.
+        }
       }
     }
     throw new Error(
-      `could not load site ${entry.domain} from any backend: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+      `Could not load ${entry.domain}: the live site could not be reached, and no archived copy is available either. Check your connection and try again.`,
     );
   }
 }

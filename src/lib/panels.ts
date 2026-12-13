@@ -53,6 +53,7 @@ import {
 import { buildNewlyUpdatedFeed, buildTrendingFeed } from "./viewer/search.js";
 import { draftWithFields, saveDraft, validateDraft, validateMailAddress } from "./mail/compose.js";
 import type { MailDraft } from "./mail/compose.js";
+import { envelopeFromPointerDelivery, outboxPayloadUrl } from "./mail/lists.js";
 import type { MailKeypair } from "./mail/types.js";
 import { inboxViewModel, MAIL_NO_KEY_COPY, MAIL_ONLY_PROTOCOL_NOTICE } from "./mail/mail-ui.js";
 import { bindDriveDropZone, DropUploadTracker, DROP_ZONE_COPY, fileListView, HONEST_LIMITS_COPY, pooledDriveView, quotaView } from "./drive/drive-ui.js";
@@ -79,6 +80,12 @@ export interface PanelHostOptions {
    *  language outcome for the status line. Absent in tests — the
    *  Send button then says so. */
   onSendMail?: (draft: MailDraft, keypair: MailKeypair) => Promise<{ ok: boolean; message: string }>;
+  /** Mail panel: plain-words preview of who a compose will go to
+   *  (hunt 10) — the shell loads the recipient domains' mailing
+   *  lists and expands any list address, so the panel can show the
+   *  expansion before sending. Null = nothing extra to say (no list
+   *  addresses). Absent in tests — no preview note is shown. */
+  onPreviewMailRecipients?: (draft: MailDraft) => Promise<string | null>;
   /** Mail panel: a keypair was just created (or cleared) — the shell
    *  uses it to configure the P2P identity + inbound envelope
    *  handler. */
@@ -180,10 +187,14 @@ export interface PanelState {
    *  after an add/remove/reorder/primary change survives the
    *  re-render. Null until the first change in this mount. */
   rootListStatus: string | null;
+  /** Last inbox-refresh outcome (hunt 10): kept in state so it
+   *  survives the re-render that shows the refreshed inbox — setting
+   *  the status div and then re-rendering used to wipe it. */
+  mailRefreshStatus: string | null;
 }
 
 export function createPanelState(): PanelState {
-  return { mailKeypair: null, mailAddress: "", vaultLabel: null, vault: null, vaultFiles: [], tosStore: createPersistentTosStore(), mailDraft: null, pooledVaults: [], delegations: {}, delegationParent: "", rootListStatus: null };
+  return { mailKeypair: null, mailAddress: "", vaultLabel: null, vault: null, vaultFiles: [], tosStore: createPersistentTosStore(), mailDraft: null, pooledVaults: [], delegations: {}, delegationParent: "", rootListStatus: null, mailRefreshStatus: null };
 }
 
 function esc(s: string): string {
@@ -344,18 +355,19 @@ export async function renderPanelHtml(
       return (
         h +
         note(`Signed in to protocol mail as ${state.mailAddress}. ${MAIL_ONLY_PROTOCOL_NOTICE}`) +
-        section("Inbox", `<p><button id="an-mail-refresh-btn" type="button">Refresh inbox</button></p><div id="an-mail-refresh-status" role="status"></div>` + (vm.totalCount === 0 ? `<p>${esc(vm.emptyCopy)}</p>` : `<ul>${vm.rows.map((r) => `<li><strong>${esc(r.subject)}</strong> — ${esc(r.from)} · ${esc(r.snippet)}</li>`).join("")}</ul><p>${vm.unreadCount} unread.</p>`)) +
+        section("Inbox", `<p><button id="an-mail-refresh-btn" type="button">Refresh inbox</button></p><div id="an-mail-refresh-status" role="status">${state.mailRefreshStatus ? esc(state.mailRefreshStatus) : ""}</div>` + (vm.totalCount === 0 ? `<p>${esc(vm.emptyCopy)}</p>` : `<ul>${vm.rows.map((r) => `<li><strong>${esc(r.subject)}</strong> — ${esc(r.from)} · ${esc(r.snippet)}</li>`).join("")}</ul><p>${vm.unreadCount} unread.</p>`)) +
         section(
           "Compose (draft saved locally)",
-          `<label>To <input id="an-mail-to" type="text" placeholder="friend@computers.edu"></label>
+          `<label>To <input id="an-mail-to" type="text" placeholder="friend@computers.edu (comma-separated)"></label>
            <label>CC <input id="an-mail-cc" type="text" placeholder="teammate@computers.edu (optional, comma-separated)"></label>
            <label>BCC <input id="an-mail-bcc" type="text" placeholder="quiet@computers.edu (optional, comma-separated)"></label>
+           <div id="an-mail-recipients-note" role="status"></div>
            <label>Subject <input id="an-mail-subject" type="text"></label>
            <label>Body <textarea id="an-mail-body" rows="4"></textarea></label>
            <button id="an-mail-draft-btn" type="button">Save draft</button>
            <button id="an-mail-send-btn" type="button">Send</button>
            <div id="an-mail-draft-status" role="status"></div>
-           <p class="an-note">Send seals the draft with the recipient's public key from the contacts directory and delivers it — straight to the recipient when they are an online peer, otherwise to their GitHub inbox. Sending needs a signed-in GitHub account; without one the button refuses and the draft still saves locally.</p>`,
+           <p class="an-note">A mailing list address (like staff@computers.edu) expands to its members when you send — who it will go to is shown above before you send. Send seals the draft with each recipient's public key from the contacts directory and delivers it — straight to the recipient when they are an online peer, otherwise to their GitHub inbox. Sending needs a signed-in GitHub account; without one the button refuses and the draft still saves locally.</p>`,
         )
       );
     }
@@ -627,18 +639,87 @@ export async function wirePanel(
         .pollInbox(login, token)
         .then(async ({ pulled }) => {
           const inbox = app.openInbox(keypair);
+          let pointerFailures = 0;
           for (const item of pulled) {
             if (item.envelope) await inbox.receive(item.envelope, item.issueNumber);
+            // Hunt 10: large-list mail arrives as a pointer. Fetch the
+            // single stored payload, verify it against the pointer,
+            // and store the sealed envelope like any other mail —
+            // decryption still happens locally on open. A payload
+            // that cannot be fetched/verified is left in the GitHub
+            // inbox for the next refresh, and said out loud.
+            if (item.pointer) {
+              try {
+                const url = outboxPayloadUrl(item.pointer.pointer.payloadRef);
+                if (!url) throw new Error("unknown payload location");
+                const res = await fetchFn(url);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const envelope = await envelopeFromPointerDelivery(
+                  item.pointer,
+                  await res.text(),
+                  state.mailAddress,
+                );
+                await inbox.receive(envelope, item.issueNumber);
+              } catch {
+                pointerFailures++;
+              }
+            }
           }
-          if (status) status.textContent = pulled.length ? `${pulled.length} new message${pulled.length === 1 ? "" : "s"} pulled from the GitHub inbox.` : "Inbox is up to date — nothing new.";
+          state.mailRefreshStatus =
+            (pulled.length ? `${pulled.length} new message${pulled.length === 1 ? "" : "s"} pulled from the GitHub inbox.` : "Inbox is up to date — nothing new.") +
+            (pointerFailures
+              ? ` ${pointerFailures} mailing-list message${pointerFailures === 1 ? "" : "s"} could not be fetched yet — refresh again to retry.`
+              : "");
           rerender();
         })
         .catch((e) => {
           if (status) status.textContent = friendlyErrorMessage(e, "GitHub");
         });
     });
+    // Hunt 10: mailing-list preview. As the recipient fields change,
+    // ask the shell who the mail will actually go to (list addresses
+    // expanded) and show it before sending. A sequence number keeps a
+    // slow answer from overwriting a newer one; a failed preview says
+    // nothing rather than guessing — the send itself still expands
+    // and refuses unknown lists plainly.
+    if (opts.onPreviewMailRecipients) {
+      let previewSeq = 0;
+      let previewTimer: ReturnType<typeof setTimeout> | undefined;
+      const updatePreview = (): void => {
+        // Debounced: the preview reads the domains' mailing lists.
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(updatePreviewNow, 400);
+      };
+      const updatePreviewNow = (): void => {
+        const note = $("an-mail-recipients-note");
+        if (!note) return;
+        const draft = draftWithFields(state.mailDraft, state.mailAddress, {
+          to: splitMailAddresses(($("an-mail-to") as HTMLInputElement | null)?.value ?? ""),
+          cc: splitMailAddresses(($("an-mail-cc") as HTMLInputElement | null)?.value ?? ""),
+          bcc: splitMailAddresses(($("an-mail-bcc") as HTMLInputElement | null)?.value ?? ""),
+          subject: "",
+          body: "",
+        });
+        if (draft.to.length + draft.cc.length + draft.bcc.length === 0) {
+          note.textContent = "";
+          return;
+        }
+        const seq = ++previewSeq;
+        void opts
+          .onPreviewMailRecipients?.(draft)
+          .then((copy) => {
+            if (seq === previewSeq) note.textContent = copy ?? "";
+          })
+          .catch(() => {
+            if (seq === previewSeq) note.textContent = "";
+          });
+      };
+      for (const id of ["an-mail-to", "an-mail-cc", "an-mail-bcc"]) {
+        $(id)?.addEventListener("input", updatePreview);
+      }
+    }
     $("an-mail-draft-btn")?.addEventListener("click", () => {
-      const to = ($("an-mail-to") as HTMLInputElement | null)?.value.trim() ?? "";
+      const to = splitMailAddresses(($("an-mail-to") as HTMLInputElement | null)?.value ?? "");
       const cc = splitMailAddresses(($("an-mail-cc") as HTMLInputElement | null)?.value ?? "");
       const bcc = splitMailAddresses(($("an-mail-bcc") as HTMLInputElement | null)?.value ?? "");
       const subject = ($("an-mail-subject") as HTMLInputElement | null)?.value ?? "";
@@ -647,7 +728,7 @@ export async function wirePanel(
       // Hunt 7 (draftId): reuse the draft already being composed —
       // a fresh newDraft() per click used to mint a new id each time,
       // so saving twice stored two identical rows.
-      const draft = draftWithFields(state.mailDraft, state.mailAddress, { to: to ? [to] : [], cc, bcc, subject, body });
+      const draft = draftWithFields(state.mailDraft, state.mailAddress, { to, cc, bcc, subject, body });
       const problems = validateDraft(draft);
       if (problems.length) {
         if (status) status.textContent = problems.join(" ");
@@ -664,7 +745,7 @@ export async function wirePanel(
     // inbox fallback). The button refuses plainly without sign-in
     // instead of pretending to send.
     $("an-mail-send-btn")?.addEventListener("click", () => {
-      const to = ($("an-mail-to") as HTMLInputElement | null)?.value.trim() ?? "";
+      const to = splitMailAddresses(($("an-mail-to") as HTMLInputElement | null)?.value ?? "");
       const cc = splitMailAddresses(($("an-mail-cc") as HTMLInputElement | null)?.value ?? "");
       const bcc = splitMailAddresses(($("an-mail-bcc") as HTMLInputElement | null)?.value ?? "");
       const subject = ($("an-mail-subject") as HTMLInputElement | null)?.value ?? "";
@@ -672,7 +753,7 @@ export async function wirePanel(
       const status = $("an-mail-draft-status");
       // Hunt 7 (draftId): same reuse as Save — the send also saves
       // first, and must save the SAME draft, not a second row.
-      const draft: MailDraft = draftWithFields(state.mailDraft, state.mailAddress, { to: to ? [to] : [], cc, bcc, subject, body });
+      const draft: MailDraft = draftWithFields(state.mailDraft, state.mailAddress, { to, cc, bcc, subject, body });
       const problems = validateDraft(draft);
       if (problems.length) {
         if (status) status.textContent = problems.join(" ");

@@ -17,6 +17,7 @@ import {
   type EnvelopeRecipient,
 } from "./crypto.js";
 import { replyAllRecipients } from "./inbox.js";
+import { isLargeList, type MailListStore } from "./lists.js";
 import { MAIL_DRAFTS_STORE, openMailDb } from "./mail-db.js";
 import type { ContactEntry } from "./types.js";
 import {
@@ -326,4 +327,156 @@ export async function buildMailFromDraft(
     );
   }
   return sealMail(plain, recipients, [...draft.bcc]);
+}
+
+// --- mailing lists in compose/send (hunt 10) -----------------------------
+//
+// Hunt 9 finding: MailListStore.expandRecipients and
+// MailDelivery.deliverLargeList had no callers in src/ — mailing lists
+// were library-only. planMailSend is the wiring point: the shell loads
+// the recipient domains' lists (lists.loadMailListStore), plans the
+// send here, shows previewCopy before sending, and then either sends
+// the expanded draft through the normal path (small), stores the
+// payload once and delivers pointers (large), or refuses plainly
+// (unknown list — nobody is silently missed).
+
+/** One list address found in a draft field, and who it expands to
+ *  (the members who will actually receive the mail through it:
+ *  the sender and anyone already addressed in an earlier field are
+ *  not counted twice). */
+export interface ListExpansion {
+  list: MailAddress;
+  name: string;
+  field: "to" | "cc" | "bcc";
+  members: MailAddress[];
+}
+
+export interface MailSendPlan {
+  /** direct: no list addresses — send the draft exactly as written.
+   *  expanded: lists expanded, normal per-recipient delivery.
+   *  large: expanded recipient count reached the large-list
+   *  threshold — store the payload once, deliver pointers.
+   *  unknown-lists: a list-looking address is not a known list —
+   *  refuse the send (previewCopy says why) and keep the draft. */
+  kind: "direct" | "expanded" | "large" | "unknown-lists";
+  /** The draft to seal/send: list addresses replaced by their
+   *  members, field by field (a BCC list stays BCC, so its members
+   *  stay hidden from the other recipients). For "direct" this is
+   *  the original draft, unchanged. The draftId never changes, so
+   *  draft save/send/remove behaviour is preserved. */
+  draft: MailDraft;
+  expansions: ListExpansion[];
+  unknownLists: MailAddress[];
+  /** Every recipient after expansion, deduped, sender excluded. */
+  recipients: MailAddress[];
+  recipientCount: number;
+  /** Plain-words copy for the compose panel / status line: who the
+   *  mail will go to, or why it will not send. Null for a direct
+   *  send, where there is nothing extra to say. */
+  previewCopy: string | null;
+}
+
+function peopleCopy(count: number): string {
+  return `${count} ${count === 1 ? "person" : "people"}`;
+}
+
+function nameListCopy(addresses: MailAddress[]): string {
+  const shown = addresses.slice(0, 10);
+  const rest = addresses.length - shown.length;
+  return shown.join(", ") + (rest > 0 ? `, and ${rest} more` : "");
+}
+
+/** Plan a send against the known mailing lists. Pure: no network, no
+ *  sealing — the shell does those with the plan this returns. */
+export function planMailSend(draft: MailDraft, store: MailListStore): MailSendPlan {
+  const expansions: ListExpansion[] = [];
+  const unknownLists: MailAddress[] = [];
+  const seen = new Set<string>([draft.from.toLowerCase()]);
+  const expandedFields: Record<"to" | "cc" | "bcc", MailAddress[]> = {
+    to: [],
+    cc: [],
+    bcc: [],
+  };
+  for (const field of ["to", "cc", "bcc"] as const) {
+    const addresses = draft[field];
+    const { recipients, unknownLists: unknown } = store.expandRecipients(
+      addresses,
+      draft.from,
+    );
+    unknownLists.push(...unknown);
+    for (const address of addresses) {
+      const list = store.lookup(address);
+      if (!list) continue;
+      const members = list.members.filter(
+        (m) => m.toLowerCase() !== draft.from.toLowerCase() && !seen.has(m.toLowerCase()),
+      );
+      expansions.push({ list: list.address, name: list.name, field, members });
+      for (const m of members) seen.add(m.toLowerCase());
+    }
+    for (const recipient of recipients) {
+      const key = recipient.toLowerCase();
+      if (seen.has(key) && !expandedFields[field].includes(recipient)) {
+        // Already addressed via an earlier field (or as a list member
+        // above): one copy is enough, in the earliest field.
+        if (![...expandedFields.to, ...expandedFields.cc, ...expandedFields.bcc].includes(recipient)) {
+          expandedFields[field].push(recipient);
+        }
+        continue;
+      }
+      seen.add(key);
+      expandedFields[field].push(recipient);
+    }
+  }
+  const recipients = [...expandedFields.to, ...expandedFields.cc, ...expandedFields.bcc];
+  const recipientCount = recipients.length;
+
+  if (unknownLists.length > 0) {
+    const names = unknownLists.join(", ");
+    return {
+      kind: "unknown-lists",
+      draft,
+      expansions,
+      unknownLists,
+      recipients,
+      recipientCount,
+      previewCopy:
+        `We could not find a mailing list called ${names}. ` +
+        `Check the address, or remove it — the message will not send while it is there, so nobody is silently missed.`,
+    };
+  }
+  if (expansions.length === 0) {
+    return {
+      kind: "direct",
+      draft,
+      expansions,
+      unknownLists,
+      recipients: [...draft.to, ...draft.cc, ...draft.bcc],
+      recipientCount: draft.to.length + draft.cc.length + draft.bcc.length,
+      previewCopy: null,
+    };
+  }
+  const expandedDraft: MailDraft = { ...draft, ...expandedFields };
+  const large = isLargeList(recipientCount);
+  const parts = expansions.map(
+    (e) =>
+      `${e.list} is a mailing list — it will go to ${peopleCopy(e.members.length)}` +
+      (e.members.length > 0 ? `: ${nameListCopy(e.members)}` : "") +
+      ".",
+  );
+  parts.push(`In total this message will go to ${peopleCopy(recipientCount)}.`);
+  if (large) {
+    parts.push(
+      "Because that is a large list, the encrypted message is stored once in your public mail-outbox repo " +
+        "(still encrypted — only the recipients can open it) and each person gets a small pointer to it in their GitHub inbox.",
+    );
+  }
+  return {
+    kind: large ? "large" : "expanded",
+    draft: expandedDraft,
+    expansions,
+    unknownLists,
+    recipients,
+    recipientCount,
+    previewCopy: parts.join(" "),
+  };
 }
