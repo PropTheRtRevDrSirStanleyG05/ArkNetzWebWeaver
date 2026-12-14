@@ -86,7 +86,7 @@ export function handleRedirect(
  *  the Master Admin Panel for this login; enforcement is GitHub's 403 on
  *  protocol-root writes, never the UI (thread turn 9). */
 export function isMasterUser(githubLogin: string | null | undefined): boolean {
-  return githubLogin === MASTER_GITHUB_USER;
+  return !!githubLogin && githubLogin.toLowerCase() === MASTER_GITHUB_USER.toLowerCase();
 }
 
 /** The Tauri shell's invoke bridge, when the app runs inside Tauri

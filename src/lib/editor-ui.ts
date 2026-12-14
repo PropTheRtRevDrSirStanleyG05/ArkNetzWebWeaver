@@ -477,6 +477,18 @@ export class EditorUI {
     const value = input.value.trim();
     if (!value) return;
     const cmd = parseSlashCommand(value);
+    // Hunt 11: "/app" via the slash box bypassed the apps.embed
+    // gate the inserter enforces (guardApp) — an editor-role user
+    // could insert an app block the role forbids.
+    if (cmd?.type === "app") {
+      this.guardApp("app", () => this.insertSlash(value, cmd));
+      return;
+    }
+    this.insertSlash(value, cmd);
+  }
+
+  private insertSlash(value: string, cmd: ReturnType<typeof parseSlashCommand>): void {
+    const input = this.$("slash-input") as HTMLInputElement;
     if (cmd && this.editor && (cmd.type === "list" || cmd.type === "table")) {
       // EditorState.typeLine can only pass { type, text } through, so
       // it cannot carry a list style or a table size — list/table slash
@@ -532,8 +544,9 @@ export class EditorUI {
     }
   }
 
+  private publishing = false;
   private async handlePublish(): Promise<void> {
-    if (!this.editor) return;
+    if (!this.editor || this.publishing) return;
     const gate = gatePublish(this.role);
     if (!gate.allowed) {
       this.setStatus(gate.reason);
@@ -544,7 +557,16 @@ export class EditorUI {
     const owner = this.opts.getGithubLogin();
     const repo = this.opts.getSiteRepo(doc.domain);
     this.setStatus(`Publishing ${doc.domain}…`);
-    const result = await this.editor.publish(this.role, token, owner ?? "", repo, this.opts.githubFetch);
+    this.publishing = true;
+    let result;
+    try {
+      result = await this.editor.publish(this.role, token, owner ?? "", repo, this.opts.githubFetch);
+    } catch (err) {
+      this.setStatus(`Publish failed — ${friendlyErrorMessage(err, "GitHub")}`);
+      return;
+    } finally {
+      this.publishing = false;
+    }
     if (!result.ok) {
       this.setStatus(result.reason);
       return;
@@ -771,6 +793,7 @@ export class EditorUI {
     b.type = "button";
     b.textContent = text;
     b.title = title;
+    b.setAttribute("aria-label", title);
     b.onclick = (e) => {
       e.stopPropagation();
       fn();
@@ -1308,6 +1331,9 @@ export class EditorUI {
       b.type = "button";
       b.textContent = text;
       b.title = title;
+      // Hunt 11: icon-only block controls (↑ ↓ ⧉ ✕) relied on title
+      // alone for their accessible name.
+      b.setAttribute("aria-label", title);
       b.onclick = (e) => {
         e.stopPropagation();
         fn();
@@ -1857,9 +1883,11 @@ export class EditorUI {
     const slugInput = document.createElement("input");
     slugInput.type = "text";
     slugInput.placeholder = "new-page slug";
+    slugInput.setAttribute("aria-label", "New page slug");
     const pageTitleInput = document.createElement("input");
     pageTitleInput.type = "text";
     pageTitleInput.placeholder = "New page title";
+    pageTitleInput.setAttribute("aria-label", "New page title");
     const addPageBtn = document.createElement("button");
     addPageBtn.type = "button";
     addPageBtn.textContent = "+ Add page";

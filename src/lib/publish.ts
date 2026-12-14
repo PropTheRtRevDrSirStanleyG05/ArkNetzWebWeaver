@@ -16,7 +16,7 @@
 import { GITHUB_API_BASE } from "./config.js";
 import { friendlyErrorMessage } from "./friendly-error.js";
 import { gateAppEmbed, gatePublish } from "./roles.js";
-import { validateDocument } from "./blocks.js";
+import { documentHasAppBlock, validateDocument } from "./blocks.js";
 import { compressJson } from "./zstd.js";
 import type { SiteDocument, TeamRole } from "./types.js";
 
@@ -91,7 +91,7 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
   const { doc, role } = input;
   const publishGate = gatePublish(role);
   if (!publishGate.allowed) return { ok: false, reason: publishGate.reason };
-  if (doc.blocks.some((b) => b.type === "app")) {
+  if (documentHasAppBlock(doc)) {
     const gate = gateAppEmbed(role);
     if (!gate.allowed) return { ok: false, reason: gate.reason };
   }
@@ -149,8 +149,15 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
     return { ok: false, reason: `Publish failed — ${friendlyErrorMessage(err, "GitHub")}` };
   }
   if (getRes.status === 200) {
-    const body = (await getRes.json()) as Record<string, unknown>;
-    if (typeof body.sha !== "string") {
+    // Hunt 11: a non-JSON 200 (proxy/error page) threw a raw
+    // SyntaxError out of publishSite instead of a plain refusal.
+    let body: Record<string, unknown>;
+    try {
+      body = (await getRes.json()) as Record<string, unknown>;
+    } catch {
+      return { ok: false, reason: "Publish failed — GitHub returned an unreadable reply checking the existing file; nothing was published. Try again." };
+    }
+    if (typeof body.sha !== "string" || !body.sha) {
       return { ok: false, reason: "Publish failed — GitHub returned a file without a SHA; refusing to overwrite blindly" };
     }
     existingSha = body.sha;
@@ -186,9 +193,16 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
     const detailMsg = githubBodyMessage(text);
     return { ok: false, reason: `Publish failed — GitHub returned HTTP ${putRes.status} writing ${PUBLISH_FILENAME}${detailMsg ? `: ${detailMsg}` : ""}` };
   }
-  const putJson = (await putRes.json()) as { commit?: { sha?: string } };
+  let putJson: { commit?: { sha?: string } };
+  try {
+    putJson = (await putRes.json()) as { commit?: { sha?: string } };
+  } catch {
+    // The write was accepted (200/201) but the reply is unreadable:
+    // say so honestly instead of throwing — a retry would re-publish.
+    return { ok: false, reason: "Publish may have succeeded — GitHub accepted the write but returned an unreadable reply, so the commit could not be confirmed. Check the site before publishing again." };
+  }
   const commitSha = putJson.commit?.sha;
-  if (typeof commitSha !== "string") {
+  if (typeof commitSha !== "string" || !commitSha) {
     return { ok: false, reason: "Publish failed — GitHub accepted the write but returned no commit SHA" };
   }
   return {

@@ -99,7 +99,7 @@ export function panelById(id: string): AppPanel | undefined {
  *  Master" note. Hiding the button is UI only; enforcement is still
  *  GitHub's 403 on the moderation repo, never this check. */
 export function panelVisibleForLogin(panel: AppPanel, githubLogin: string | null | undefined): boolean {
-  if (panel.id === "moderation") return githubLogin === MASTER_GITHUB_USER;
+  if (panel.id === "moderation") return !!githubLogin && githubLogin.toLowerCase() === MASTER_GITHUB_USER.toLowerCase();
   return true;
 }
 

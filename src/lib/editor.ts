@@ -4,7 +4,7 @@
 // pages, and the publish stub. The DOM wiring lives in main.ts; this
 // module is what the tests exercise, and what the UI calls.
 
-import { defaultBlock, newBlockId, parseSlashCommand, validateDocument } from "./blocks.js";
+import { defaultBlock, documentHasAppBlock, newBlockId, parseSlashCommand, validateDocument } from "./blocks.js";
 import { gateAppEmbed, gatePublish } from "./roles.js";
 import type { BlockNode, BlockType, SiteDocument, TeamRole } from "./types.js";
 import { applyFormat, clearLink, plainText, runsFromText, setLink } from "./inline.js";
@@ -128,8 +128,13 @@ export class EditorState {
 
   constructor(doc: SiteDocument) {
     this.doc = doc;
+    // Hunt 11: duplicate ids (hand-written/imported docs) made
+    // delete/select hit every block sharing the id. First keeps
+    // its id; later duplicates get fresh ones.
+    const seen = new Set<string>();
     this.doc.blocks.forEach((b) => {
-      if (!b.id) b.id = newBlockId();
+      if (!b.id || seen.has(b.id)) b.id = newBlockId();
+      seen.add(b.id);
     });
   }
 
@@ -484,9 +489,9 @@ export class EditorState {
   }
 
   deleteBlock(id: string): boolean {
-    const before = this.doc.blocks.length;
-    this.doc.blocks = this.doc.blocks.filter((b) => b.id !== id);
-    if (this.doc.blocks.length === before) return false;
+    const i = this.doc.blocks.findIndex((b) => b.id === id);
+    if (i < 0) return false;
+    this.doc.blocks.splice(i, 1);
     if (this.selectedBlockId === id) this.selectedBlockId = null;
     this.dirty = true;
     this.noteLocalChange();
@@ -573,10 +578,30 @@ export class EditorState {
   /** Add a page to the domain. The global nav gains an entry, so every
    *  page of the domain shows the new page — that is the point. */
   addPage(slug: string, title: string): PageRecord {
-    const page: PageRecord = { slug, title, blocks: [{ type: "h1", text: title, id: newBlockId() }] };
-    this.pages.push(page);
-    const href = `arknetz://${this.doc.domain}/${slug}`;
-    this.doc.nav = [...(this.doc.nav ?? []), { label: title, href }];
+    const cleanSlug = slug.trim().replace(/^\/+|\/+$/g, "");
+    const page: PageRecord = { slug: cleanSlug, title, blocks: [{ type: "h1", text: title, id: newBlockId() }] };
+    // Hunt 11: the page used to live only in this.pages, which
+    // Publish/export/offline never serialise — the nav entry
+    // published, the page body did not, and readers landed on the
+    // root fallback. Write the sub-document into doc.pages (the
+    // shape the reader resolves), replacing any page/nav entry
+    // for the same slug instead of duplicating them.
+    this.pages = [...this.pages.filter((p) => p.slug !== cleanSlug), page];
+    this.doc.pages = {
+      ...(this.doc.pages ?? {}),
+      [cleanSlug]: {
+        domain: this.doc.domain,
+        title,
+        theme: this.doc.theme,
+        nav: this.doc.nav,
+        blocks: page.blocks,
+      },
+    };
+    const href = `arknetz://${this.doc.domain}/${cleanSlug}`;
+    this.doc.nav = [...(this.doc.nav ?? []).filter((n) => n.href !== href), { label: title, href }];
+    // Keep the sub-page's nav pointing at the same global nav.
+    const sub = this.doc.pages[cleanSlug];
+    if (sub) sub.nav = this.doc.nav;
     this.dirty = true;
     return page;
   }
@@ -602,7 +627,7 @@ export class EditorState {
   ): Promise<{ ok: true; preview: PublishPreview } | { ok: false; reason: string }> {
     const publishGate = gatePublish(role);
     if (!publishGate.allowed) return { ok: false, reason: publishGate.reason };
-    if (this.doc.blocks.some((b) => b.type === "app")) {
+    if (documentHasAppBlock(this.doc)) {
       const gate = gateAppEmbed(role);
       if (!gate.allowed) return { ok: false, reason: gate.reason };
     }

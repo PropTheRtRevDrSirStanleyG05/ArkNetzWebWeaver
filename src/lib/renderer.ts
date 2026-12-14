@@ -167,6 +167,7 @@ export function visibilityClasses(block: BlockNode): string {
 
 /** The shared renderer: editor and reader both call this, never a fork. */
 export function renderBlock(block: BlockNode, options?: RenderOptions): string {
+  if (!block || typeof block !== "object") return `<p class="an-unknown">[invalid block]</p>`;
   const html = renderBlockInner(block, options);
   const cls = visibilityClasses(block);
   return cls ? `<div class="${cls}">${html}</div>` : html;
@@ -241,7 +242,7 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       // second title the renderer adds.
       return `<section class="an-hero"><h2>${escapeHtml(block.title ?? block.text ?? "")}</h2>${block.subtitle ? `<p class="an-subtitle">${escapeHtml(block.subtitle)}</p>` : ""}</section>`;
     case "nav": {
-      const items = (block.items ?? [])
+      const items = (Array.isArray(block.items) ? block.items : [])
         .map((i) => {
           const href = outHref(safeSrc(i.href), options);
           return `<a href="${escapeHtml(href)}"${arknetzLinkAttrs(href)}>${escapeHtml(i.text ?? "")}</a>`;
@@ -250,19 +251,19 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       return `<nav class="an-nav">${items}</nav>`;
     }
     case "cols": {
-      const cols = (block.columns ?? [])
-        .map((col) => `<div class="an-col">${col.map((b) => renderBlock(b, options)).join("")}</div>`)
+      const cols = (Array.isArray(block.columns) ? block.columns : [])
+        .map((col) => `<div class="an-col">${(Array.isArray(col) ? col : []).map((b) => renderBlock(b, options)).join("")}</div>`)
         .join("");
       return `<div class="an-cols">${cols}</div>`;
     }
     case "cards": {
-      const cards = (block.items ?? [])
+      const cards = (Array.isArray(block.items) ? block.items : [])
         .map((i) => `<article class="an-card">${renderBlock(i, options)}</article>`)
         .join("");
       return `<div class="an-cards">${cards}</div>`;
     }
     case "series-grid": {
-      const items = (block.items ?? [])
+      const items = (Array.isArray(block.items) ? block.items : [])
         .map((i) => `<article class="an-card">${renderBlock(i, options)}</article>`)
         .join("");
       return `<section class="an-series"><h2>${escapeHtml(block.title ?? "Series")}</h2><div class="an-cards">${items}</div></section>`;
@@ -276,8 +277,14 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       }
       const src = safeSrc(block.src);
       if (!src) return `<p class="an-blocked">[image blocked: unsafe source]</p>`;
+      // Hunt 11: focalPoint comes from the site document (network
+      // JSON) — unvalidated values broke out of the style attribute
+      // (x: '0" onerror="…' injected an event handler). Only finite
+      // numbers, clamped to the documented 0-100 range, are emitted.
+      const focalAxis = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 50;
       const focal = block.focalPoint
-        ? ` style="object-position:${block.focalPoint.x}% ${block.focalPoint.y}%"`
+        ? ` style="object-position:${focalAxis(block.focalPoint.x)}% ${focalAxis(block.focalPoint.y)}%"`
         : "";
       const alt = block.decorative ? "" : (block.alt ?? "");
       const caption = block.caption ?? (block.decorative ? "" : (block.alt ?? ""));
@@ -291,7 +298,7 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       return `<video src="${escapeHtml(src)}" controls preload="metadata"${poster ? ` poster="${escapeHtml(poster)}"` : ""}></video>`;
     }
     case "docs-sidebar": {
-      const items = (block.items ?? [])
+      const items = (Array.isArray(block.items) ? block.items : [])
         .map((i) => {
           const href = outHref(safeSrc(i.href), options);
           return `<li><a href="${escapeHtml(href)}"${arknetzLinkAttrs(href)}>${escapeHtml(i.text ?? "")}</a></li>`;
@@ -300,7 +307,7 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       return `<aside class="an-docs-sidebar"><ul>${items}</ul></aside>`;
     }
     case "gallery": {
-      const items = (block.items ?? [])
+      const items = (Array.isArray(block.items) ? block.items : [])
         .map((i) => renderBlockInner(i, options))
         .join("");
       return `<div class="an-gallery">${items}</div>`;
@@ -324,14 +331,14 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       if (block.appSrcdoc) {
         const token = appBridgeTokenFor(block, options);
         const srcdoc = token ? injectAppBridgeShim(block.appSrcdoc, token) : block.appSrcdoc;
-        return `<iframe class="an-app" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" srcdoc="${escapeHtml(srcdoc)}"></iframe>`;
+        return `<iframe class="an-app" title="Embedded app" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" srcdoc="${escapeHtml(srcdoc)}"></iframe>`;
       }
       const src = safeSrc(block.appSrc);
       if (!src) return `<p class="an-blocked">[app blocked: no safe source]</p>`;
-      return `<iframe class="an-app" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" src="${escapeHtml(src)}"></iframe>`;
+      return `<iframe class="an-app" title="Embedded app" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" src="${escapeHtml(src)}"></iframe>`;
     }
     default:
-      return `<p class="an-unknown">[unsupported block: ${escapeHtml((block as BlockNode).type)}]</p>`;
+      return `<p class="an-unknown">[unsupported block: ${escapeHtml(String((block as BlockNode).type ?? "unknown"))}]</p>`;
   }
 }
 
@@ -379,22 +386,27 @@ pre{background:#f3f4f6;padding:1rem;border-radius:8px;overflow:auto;max-width:10
 `;
 
 export function renderSiteDocument(site: SiteDocument, options?: RenderOptions): string {
-  const accent = site.theme?.accent ?? "#2563eb";
-  const header = (site.header ?? []).map((b) => renderBlock(b, options)).join("\n");
-  const footer = (site.footer ?? []).map((b) => renderBlock(b, options)).join("\n");
-  const nav = (site.nav ?? [])
+  // Hunt 11: the theme accent is site-document data interpolated
+  // into a <style> block — a crafted accent ("red}</style><svg…")
+  // broke out of the stylesheet into the reader DOM. Only a plain
+  // hex colour is honoured; anything else falls back to the default.
+  const rawAccent = site.theme?.accent;
+  const accent = typeof rawAccent === "string" && /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : "#2563eb";
+  const header = (Array.isArray(site.header) ? site.header : []).map((b) => renderBlock(b, options)).join("\n");
+  const footer = (Array.isArray(site.footer) ? site.footer : []).map((b) => renderBlock(b, options)).join("\n");
+  const nav = (Array.isArray(site.nav) ? site.nav : [])
     .map((n) => {
-      const href = outHref(isSafeUrl(n.href) ? n.href : null, options);
-      return `<a href="${escapeHtml(href)}"${arknetzLinkAttrs(href)}>${escapeHtml(n.label)}</a>`;
+      const href = outHref(n && isSafeUrl(n.href ?? "") ? n.href : null, options);
+      return `<a href="${escapeHtml(href)}"${arknetzLinkAttrs(href)}>${escapeHtml(n?.label ?? "")}</a>`;
     })
     .join("");
-  const body = site.blocks.map((b) => renderBlock(b, options)).join("\n");
+  const body = (Array.isArray(site.blocks) ? site.blocks : []).map((b) => renderBlock(b, options)).join("\n");
   const css = READER_CSS.replace("#2563eb", accent);
-  return `<article class="an-site" style="--an-accent:${escapeHtml(accent)}" data-domain="${escapeHtml(site.domain)}">
+  return `<article class="an-site" style="--an-accent:${escapeHtml(accent)}" data-domain="${escapeHtml(site.domain ?? "")}">
 <style>${css}</style>
 ${nav ? `<nav class="an-nav">${nav}</nav>` : ""}
 ${header}
-<h1 class="an-title">${escapeHtml(site.title)}</h1>
+<h1 class="an-title">${escapeHtml(site.title ?? "")}</h1>
 ${body}
 ${footer ? `<footer>${footer}</footer>` : ""}
 </article>`;

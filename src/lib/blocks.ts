@@ -113,7 +113,10 @@ export function slashSuggestions(query: string): SlashCommand[] {
   const q = query.trim().toLowerCase();
   const seen = new Set<string>();
   return SLASH_COMMANDS.filter((c) => {
-    if (q && !c.keyword.includes(q) && !c.label.toLowerCase().includes(q)) return false;
+    // Hunt 11: a one-letter query matched any label containing the
+    // letter ("/h" offered Paragraph and HTML app). Keyword prefix
+    // always matches; label substring needs 2+ characters.
+    if (q && !c.keyword.startsWith(q) && !(q.length >= 2 && c.label.toLowerCase().includes(q))) return false;
     if (seen.has(c.type)) return false;
     seen.add(c.type);
     return true;
@@ -384,6 +387,9 @@ export function appendListItem(block: BlockNode, text = "New item"): boolean {
 export function insertListItem(block: BlockNode, path: number[], text = "New item"): boolean {
   const slot = listItemParent(block, path);
   if (!slot) return false;
+  // Hunt 11: an out-of-range path silently appended at the end
+  // (splice past the end) instead of refusing.
+  if (!slot.items[slot.index]) return false;
   if (!Array.isArray(block.listItems)) return false;
   if (countListItems(block.listItems) >= MAX_LIST_ITEMS) return false;
   slot.items.splice(slot.index + 1, 0, { text });
@@ -509,8 +515,10 @@ export function validateBlock(block: BlockNode, path = "blocks[0]"): string[] {
     problems.push(`${path}: unknown block type ${JSON.stringify((block as BlockNode).type)}`);
     return problems;
   }
-  if (block.appSrcdoc && block.appSrcdoc.length > 150 * 1024) {
-    problems.push(`${path}: app block exceeds the ~150 KB cap (${block.appSrcdoc.length} bytes)`);
+  if (block.appSrcdoc && new TextEncoder().encode(block.appSrcdoc).length > 150 * 1024) {
+    // Hunt 11: the cap is bytes — multibyte text slipped past a
+    // character count (100k "é" = 200 KB passed).
+    problems.push(`${path}: app block exceeds the ~150 KB cap (${new TextEncoder().encode(block.appSrcdoc).length} bytes)`);
   }
   if (block.appSrc && block.appSrcdoc) {
     problems.push(`${path}: app block must have appSrc or appSrcdoc, not both`);
@@ -520,9 +528,23 @@ export function validateBlock(block: BlockNode, path = "blocks[0]"): string[] {
   }
   if (block.type === "list") problems.push(...validateList(block, path));
   if (block.type === "table") problems.push(...validateTable(block, path));
-  for (const child of block.items ?? []) problems.push(...validateBlock(child, `${path}.items`));
-  for (const col of block.columns ?? []) {
-    for (const child of col) problems.push(...validateBlock(child, `${path}.columns`));
+  // Hunt 11: non-array items/columns (hand-written or hostile JSON)
+  // threw a raw TypeError out of validation instead of reporting.
+  if (block.items !== undefined && !Array.isArray(block.items)) {
+    problems.push(`${path}: items is not an array`);
+  } else {
+    for (const child of block.items ?? []) problems.push(...validateBlock(child, `${path}.items`));
+  }
+  if (block.columns !== undefined && !Array.isArray(block.columns)) {
+    problems.push(`${path}: columns is not an array`);
+  } else {
+    for (const col of block.columns ?? []) {
+      if (!Array.isArray(col)) {
+        problems.push(`${path}: column is not an array`);
+        continue;
+      }
+      for (const child of col) problems.push(...validateBlock(child, `${path}.columns`));
+    }
   }
   return problems;
 }
@@ -651,8 +673,66 @@ export function validateDocument(doc: SiteDocument): string[] {
   if (!doc || typeof doc !== "object") return ["document: not an object"];
   if (!doc.domain) problems.push("document: missing domain");
   if (!doc.title) problems.push("document: missing title");
-  for (const section of [doc.header ?? [], doc.blocks, doc.footer ?? []]) {
-    section.forEach((b, i) => problems.push(...validateBlock(b, `blocks[${i}]`)));
+  const sections: [string, BlockNode[] | undefined][] = [
+    ["header", doc.header],
+    ["blocks", doc.blocks],
+    ["footer", doc.footer],
+  ];
+  for (const [name, section] of sections) {
+    if (section !== undefined && !Array.isArray(section)) {
+      problems.push(`document: ${name} is not an array`);
+      continue;
+    }
+    (section ?? []).forEach((b, i) => problems.push(...validateBlock(b, `${name}[${i}]`)));
+  }
+  // Hunt 11: sub-pages were never validated — an unknown/oversize
+  // block on doc.pages sailed through Publish. Validate each
+  // sub-page's sections (one level; a sub-page's own pages map is
+  // not a reader surface).
+  if (doc.pages !== undefined) {
+    if (!doc.pages || typeof doc.pages !== "object" || Array.isArray(doc.pages)) {
+      problems.push("document: pages is not an object");
+    } else {
+      for (const [slug, page] of Object.entries(doc.pages)) {
+        if (!page || typeof page !== "object") {
+          problems.push(`pages.${slug}: not an object`);
+          continue;
+        }
+        if (!page.title) problems.push(`pages.${slug}: missing title`);
+        for (const [name, section] of [["header", page.header], ["blocks", page.blocks], ["footer", page.footer]] as [string, BlockNode[] | undefined][]) {
+          if (section !== undefined && !Array.isArray(section)) {
+            problems.push(`pages.${slug}: ${name} is not an array`);
+            continue;
+          }
+          (section ?? []).forEach((b, i) => problems.push(...validateBlock(b, `pages.${slug}.${name}[${i}]`)));
+        }
+      }
+    }
   }
   return problems;
+}
+
+/** Does this document contain an app block anywhere — nested in
+ *  containers, header/footer, or on a sub-page? Hunt 11: the
+ *  apps.embed gate only checked top-level doc.blocks, so an app
+ *  inside Columns (or on a sub-page) published for roles without
+ *  the flag. */
+export function documentHasAppBlock(doc: SiteDocument): boolean {
+  const inBlocks = (blocks: BlockNode[] | undefined): boolean =>
+    Array.isArray(blocks) &&
+    blocks.some(
+      (b) =>
+        !!b &&
+        typeof b === "object" &&
+        (b.type === "app" ||
+          inBlocks(b.items) ||
+          (Array.isArray(b.columns) && b.columns.some((col) => inBlocks(col)))),
+    );
+  const inDoc = (d: SiteDocument): boolean =>
+    inBlocks(d.header) || inBlocks(d.blocks) || inBlocks(d.footer);
+  if (inDoc(doc)) return true;
+  if (doc.pages && typeof doc.pages === "object") {
+    return Object.values(doc.pages).some((page) => !!page && typeof page === "object" && inDoc(page));
+  }
+  return false;
 }

@@ -30,7 +30,10 @@ export const MASTER_GITHUB_USER = "PropTheRtRevDrSirStanleyG05";
 /** Is this GitHub login the Root Master? The app only REVEALS the
  *  Master Admin Panel for this login; enforcement is GitHub's 403. */
 export function isRootMaster(githubLogin: string | null | undefined): boolean {
-  return githubLogin === MASTER_GITHUB_USER;
+  // GitHub logins are case-insensitive (hunt 11: a master signing in
+  // with different casing lost the panel, same class as hunt 10's
+  // comment-owner case fix).
+  return !!githubLogin && githubLogin.toLowerCase() === MASTER_GITHUB_USER.toLowerCase();
 }
 
 export type ModerationTier = "root-master" | "parent-registrar" | "post-author";
@@ -144,6 +147,9 @@ export function createModerationPatch(input: {
   const v = validateDomain(targetDomain);
   if (!v.valid) throw new Error(`a moderation patch needs a valid target domain: ${v.reason ?? targetDomain}`);
   const createdAt = input.createdAt ?? Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(createdAt) || createdAt < 0) {
+    throw new Error("a moderation patch needs a valid createdAt (unix seconds)");
+  }
   const authorTier =
     input.authorTier ?? moderationTierFor(author, {});
   const id =
@@ -228,7 +234,18 @@ export function parseSubModerationFile(raw: unknown): SubModerationFile {
   }
   if (!Array.isArray(f.patches)) throw new Error("sub-moderation file has no patches array");
   const patches = f.patches.map((p) => parseModerationPatch(p));
+  const fileDomain = (f.domain as string).toLowerCase();
   for (const patch of patches) {
+    // Hunt 11: a registrar file could carry patches aimed at OTHER
+    // domains — nothing checked the target against the file's own
+    // domain, so a sub_moderation file could redact/remove a
+    // victim site wherever it was loaded. Scope it to the file's
+    // domain and its subdomains.
+    if (patch.target.domain !== fileDomain && !patch.target.domain.endsWith(`.${fileDomain}`)) {
+      throw new Error(
+        `sub-moderation file for ${f.domain} carries a patch (${patch.id}) targeting ${patch.target.domain} — registrars can only moderate their own domain and its subdomains`,
+      );
+    }
     if (patch.authorTier === "root-master") {
       throw new Error(
         `sub-moderation file for ${f.domain} carries a root-master patch (${patch.id}) — registrars cannot issue root-master patches`,
@@ -256,12 +273,19 @@ function patchField(patch: ModerationPatch): "text" | "media" | "whole" {
   return patch.action === "replace-text" ? "text" : "media";
 }
 
-/** Scope key: which content a patch touches. Two patches conflict
- *  only when they share a scope key AND a field (a whole-target
- *  removal conflicts with every field on that target). */
-function patchScopeKey(patch: ModerationPatch): string {
-  const post = patch.target.postId ?? "";
-  return `${patch.target.domain}|${post}`;
+/** Do two patches touch overlapping content? Domains overlap when
+ *  they are equal or one is the parent of the other (a patch on
+ *  computers.edu covers ai.computers.edu); posts overlap when either
+ *  patch is domain-wide (no postId) or both name the same post.
+ *  Hunt 11: the old exact scope-key check let a registrar's
+ *  post-specific patch re-replace text a Root Master domain-wide
+ *  patch had already redacted — the lower tier won on that block. */
+function patchesOverlap(a: ModerationPatch, b: ModerationPatch): boolean {
+  const da = a.target.domain, db = b.target.domain;
+  const domainOverlap = da === db || da.endsWith(`.${db}`) || db.endsWith(`.${da}`);
+  if (!domainOverlap) return false;
+  const pa = a.target.postId ?? "", pb = b.target.postId ?? "";
+  return !pa || !pb || pa === pb;
 }
 
 export interface ResolvedPatches {
@@ -284,21 +308,16 @@ export function resolveEffectivePatches(patches: ModerationPatch[]): ResolvedPat
   });
   const effective: ModerationPatch[] = [];
   const superseded: { patch: ModerationPatch; supersededBy: ModerationPatch }[] = [];
-  // Claimed (scope, field) pairs. "whole" claims every field.
-  const claimed = new Map<string, ModerationPatch>();
   for (const patch of sorted) {
-    const scope = patchScopeKey(patch);
     const field = patchField(patch);
-    const wholeKey = `${scope}|whole`;
-    const fieldKey = `${scope}|${field}`;
-    const blocker = claimed.get(wholeKey) ?? claimed.get(fieldKey);
+    const blocker = effective.find(
+      (e) => patchesOverlap(e, patch) && (patchField(e) === "whole" || field === "whole" || patchField(e) === field),
+    );
     if (blocker) {
       superseded.push({ patch, supersededBy: blocker });
       continue;
     }
     effective.push(patch);
-    claimed.set(fieldKey, patch);
-    if (field === "whole") claimed.set(wholeKey, patch);
   }
   return { effective, superseded };
 }
@@ -333,16 +352,135 @@ function cloneDocument(site: SiteDocument): SiteDocument {
   return JSON.parse(JSON.stringify(site)) as SiteDocument;
 }
 
-function isTextBlock(block: BlockNode): boolean {
-  return ["h1", "h2", "h3", "p", "quote", "link", "hero"].includes(block.type);
+/** Every document a patch can reach: the root plus its sub-pages.
+ *  Hunt 11: patches used to walk header/blocks/footer only, so
+ *  sub-page content (doc.pages) survived every redaction — and a
+ *  whole-domain removal left the sub-pages fully readable. */
+function allDocs(site: SiteDocument): SiteDocument[] {
+  const pages = site.pages && typeof site.pages === "object" ? Object.values(site.pages) : [];
+  return [site, ...pages.filter((d) => d && typeof d === "object" && Array.isArray(d.blocks))];
 }
 
-function isMediaBlock(block: BlockNode): boolean {
-  return ["img", "video", "audio"].includes(block.type);
+function sectionsOf(doc: SiteDocument): BlockNode[][] {
+  return [doc.header ?? [], doc.blocks ?? [], doc.footer ?? []];
 }
 
-function collectBlocks(site: SiteDocument): BlockNode[] {
-  return [...(site.header ?? []), ...site.blocks, ...(site.footer ?? [])];
+/** Visit a block and everything nested in it (items / columns). */
+function walkBlock(block: BlockNode, fn: (b: BlockNode) => void): void {
+  if (!block || typeof block !== "object") return;
+  fn(block);
+  if (Array.isArray(block.items)) for (const child of block.items) walkBlock(child, fn);
+  if (Array.isArray(block.columns)) {
+    for (const col of block.columns) {
+      if (Array.isArray(col)) for (const child of col) walkBlock(child, fn);
+    }
+  }
+}
+
+function findBlocks(site: SiteDocument, postId: string): BlockNode[] {
+  const found: BlockNode[] = [];
+  for (const doc of allDocs(site)) {
+    for (const section of sectionsOf(doc)) {
+      for (const block of section) {
+        walkBlock(block, (b) => { if (b.id === postId) found.push(b); });
+      }
+    }
+  }
+  return found;
+}
+
+/** Remove every block with this id, wherever it sits (sections,
+ *  sub-pages, nested containers). Returns how many were removed. */
+function removeBlocksById(site: SiteDocument, postId: string): number {
+  let removed = 0;
+  const filter = (blocks: BlockNode[]): BlockNode[] =>
+    blocks.filter((b) => {
+      if (b && b.id === postId) { removed += 1; return false; }
+      if (b && Array.isArray(b.items)) b.items = filter(b.items);
+      if (b && Array.isArray(b.columns)) {
+        b.columns = b.columns.map((col) => (Array.isArray(col) ? filter(col) : col));
+      }
+      return true;
+    });
+  for (const doc of allDocs(site)) {
+    doc.header = filter(doc.header ?? []);
+    doc.blocks = filter(doc.blocks ?? []);
+    doc.footer = filter(doc.footer ?? []);
+  }
+  return removed;
+}
+
+/** Replace the reader-visible text of one block (recursing into
+ *  containers). Returns true when anything was replaced. Hunt 11:
+ *  hero subtitles, link destinations, code, list items, table
+ *  cells, nav labels and image alt/caption all leaked past a
+ *  replace-text patch before. */
+function redactText(block: BlockNode, replacement: string): boolean {
+  let changed = false;
+  walkBlock(block, (b) => {
+    switch (b.type) {
+      case "h1": case "h2": case "h3": case "p": case "quote": case "code":
+        b.text = replacement; delete b.runs; changed = true; break;
+      case "link":
+        b.text = replacement; delete b.runs; delete b.href; changed = true; break;
+      case "hero":
+        b.title = replacement; b.text = replacement; delete b.subtitle; delete b.runs; changed = true; break;
+      case "series-grid":
+        if (b.title !== undefined) { b.title = replacement; changed = true; } break;
+      case "list": {
+        const visit = (items: unknown): void => {
+          if (!Array.isArray(items)) return;
+          for (const item of items as { text?: string; runs?: unknown; children?: unknown }[]) {
+            if (item && typeof item === "object") {
+              item.text = replacement; delete item.runs; changed = true; visit(item.children);
+            }
+          }
+        };
+        visit(b.listItems); break;
+      }
+      case "table":
+        if (b.caption !== undefined) { b.caption = replacement; changed = true; }
+        if (Array.isArray(b.rows)) {
+          for (const row of b.rows) {
+            if (!Array.isArray(row)) continue;
+            for (const cell of row) {
+              if (cell && typeof cell === "object") { cell.text = replacement; delete cell.runs; changed = true; }
+            }
+          }
+        }
+        break;
+      case "nav": case "docs-sidebar":
+        // Item blocks are walked as children; their text/href are
+        // handled by the link case only when typed "link" — nav
+        // items carry text/href on the item itself either way.
+        break;
+      case "img":
+        if (b.alt) { b.alt = replacement; changed = true; }
+        if (b.caption) { b.caption = replacement; changed = true; }
+        break;
+      default:
+        if (b.text !== undefined && ["cards", "cols", "gallery"].includes(b.type) === false) {
+          // Unknown/other typed blocks carrying text (nav items).
+          b.text = replacement; delete b.runs; if (b.href) delete b.href; changed = true;
+        }
+    }
+  });
+  return changed;
+}
+
+/** Replace the media source of one block (recursing into
+ *  containers); alt/caption/poster would re-describe the removed
+ *  media, so they are cleared. */
+function redactMedia(block: BlockNode, replacement: string): boolean {
+  let changed = false;
+  walkBlock(block, (b) => {
+    if (b.type === "img" || b.type === "video" || b.type === "audio") {
+      b.src = replacement;
+      delete b.poster; delete b.alt; delete b.caption;
+      changed = true;
+    }
+  });
+  return changed;
 }
 
 /** Apply patches to a site document at render time. Pure function:
@@ -388,6 +526,7 @@ export function applyModerationPatches(
       blocks: [],
       footer: [],
       nav: [],
+      pages: {},
     };
     changes.push({
       patchId: domainRemoval.id,
@@ -432,14 +571,15 @@ export function applyModerationPatches(
       continue;
     }
     const postId = patch.target.postId;
-    const inScope = (block: BlockNode): boolean =>
-      !postId || block.id === postId;
-    const scoped = collectBlocks(doc).filter(inScope);
+    // Blocks this patch reaches: the named post wherever it sits
+    // (sub-pages and nested containers included), or every top-level
+    // block of the root and its sub-pages for a domain-wide patch
+    // (the redact helpers recurse from there).
+    const scoped: BlockNode[] = postId
+      ? findBlocks(doc, postId)
+      : allDocs(doc).flatMap((d) => sectionsOf(d).flat());
 
     if (patch.action === "remove") {
-      // Post removal: drop the matching block(s) from header, body
-      // and footer. A "remove" with no postId on a post target, or
-      // with no matching block, applies to nothing.
       if (!postId) {
         changes.push({
           patchId: patch.id,
@@ -452,13 +592,7 @@ export function applyModerationPatches(
         });
         continue;
       }
-      const before = collectBlocks(doc).length;
-      const drop = (blocks: BlockNode[] | undefined): BlockNode[] =>
-        (blocks ?? []).filter((b) => b.id !== postId);
-      doc.header = drop(doc.header);
-      doc.blocks = drop(doc.blocks);
-      doc.footer = drop(doc.footer);
-      const removedCount = before - collectBlocks(doc).length;
+      const removedCount = removeBlocksById(doc, postId);
       if (removedCount === 0) {
         changes.push({
           patchId: patch.id,
@@ -485,8 +619,11 @@ export function applyModerationPatches(
     }
 
     if (patch.action === "replace-text") {
-      const targets = scoped.filter(isTextBlock);
-      if (targets.length === 0) {
+      let changed = false;
+      for (const block of scoped) {
+        if (redactText(block, patch.replacementText ?? "")) changed = true;
+      }
+      if (!changed) {
         changes.push({
           patchId: patch.id,
           tier: patch.authorTier,
@@ -498,12 +635,6 @@ export function applyModerationPatches(
           reason: postId ? `No text block with id "${postId}" exists here.` : "This site has no text blocks to replace.",
         });
         continue;
-      }
-      for (const block of targets) {
-        block.text = patch.replacementText ?? "";
-        // Inline runs would re-introduce the removed wording.
-        delete block.runs;
-        if (block.type === "hero") block.title = patch.replacementText ?? "";
       }
       changes.push({
         patchId: patch.id,
@@ -520,8 +651,11 @@ export function applyModerationPatches(
     }
 
     // replace-media
-    const targets = scoped.filter(isMediaBlock);
-    if (targets.length === 0) {
+    let mediaChanged = false;
+    for (const block of scoped) {
+      if (redactMedia(block, patch.replacementMedia ?? "")) mediaChanged = true;
+    }
+    if (!mediaChanged) {
       changes.push({
         patchId: patch.id,
         tier: patch.authorTier,
@@ -533,10 +667,6 @@ export function applyModerationPatches(
         reason: postId ? `No media block with id "${postId}" exists here.` : "This site has no media blocks to replace.",
       });
       continue;
-    }
-    for (const block of targets) {
-      block.src = patch.replacementMedia ?? "";
-      if (block.type === "video") block.poster = undefined;
     }
     changes.push({
       patchId: patch.id,
