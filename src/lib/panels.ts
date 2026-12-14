@@ -1160,12 +1160,10 @@ export async function wirePanel(
     mountP2PPanel(root, {
       ...deps,
       onSettingsChange: (next) => app.setP2PSettings(next),
-      onRotatePeerId: () => {
-        void app.rotateP2PPeerId().catch(() => undefined);
-      },
-      onResetPeerId: () => {
-        void app.resetP2PPeerId().catch(() => undefined);
-      },
+      // Hunt 11 (panels-a): return the new peer ID so the panel
+      // displays it instead of the old, no-longer-advertised one.
+      onRotatePeerId: () => app.rotateP2PPeerId(),
+      onResetPeerId: () => app.resetP2PPeerId(),
     });
   }
   if (panelId === "calls") {
@@ -1187,8 +1185,10 @@ export function mountPanels(
 ): { showPanel: (panelId: string) => void; state: PanelState; refreshNav: () => void } {
   const state = createPanelState();
   let active = "browse";
+  let showSeq = 0;
   const showPanel = (panelId: string, scroll = true): void => {
     active = panelId;
+    const seq = ++showSeq;
     for (const btn of nav.querySelectorAll<HTMLButtonElement>("button[data-panel]")) {
       btn.setAttribute("aria-selected", String(btn.dataset.panel === panelId));
     }
@@ -1203,10 +1203,19 @@ export function mountPanels(
     // yanked to the panel host. showPanel(active, false) below.
     if (scroll) scrollBelowTopbar(host);
     opts.onPanelShown?.(panelId);
-    void renderPanelHtml(app, panelId, state, opts).then((html) => {
-      host.innerHTML = html;
-      void wirePanel(host, app, panelId, state, opts, () => showPanel(active));
-    });
+    // Hunt 11: rapid panel switches resolved out of order (a slow
+    // panel overwrote the one the user landed on), and a render
+    // rejection left stale content + an unhandled rejection.
+    void renderPanelHtml(app, panelId, state, opts)
+      .then((html) => {
+        if (seq !== showSeq) return;
+        host.innerHTML = html;
+        void wirePanel(host, app, panelId, state, opts, () => showPanel(active));
+      })
+      .catch((err: unknown) => {
+        if (seq !== showSeq) return;
+        host.innerHTML = note(`This panel could not be shown (${friendlyErrorMessage(err, "the panel")}) — switch away and back to retry.`);
+      });
   };
   const buildNav = (): void => {
     nav.innerHTML = "";

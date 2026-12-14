@@ -522,7 +522,7 @@ export class AccountKeyring {
    *  the master user. Switching to a regular alt account hides them. */
   isMasterAdmin(): boolean {
     const active = this.getActive("github");
-    return !!active?.username && active.username === this.masterGithubUser;
+    return !!active?.username && active.username.toLowerCase() === this.masterGithubUser.toLowerCase();
   }
 
   /** The master account id, for UI copy ("signed in as the Root Master"). */
@@ -551,7 +551,7 @@ export async function addGithubAccount(
     await keyring.removeAccount("github", id);
   }
   const label =
-    user.login === MASTER_GITHUB_USER ? `${user.login} (Master)` : user.login;
+    user.login.toLowerCase() === MASTER_GITHUB_USER.toLowerCase() ? `${user.login} (Master)` : user.login;
   const account = await keyring.addAccount(
     "github",
     { id, label, username: user.login, avatar: user.avatarUrl ?? undefined },

@@ -170,6 +170,9 @@ pre.an-ed-text{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px
 .an-ed-bar .an-ed-label{font-weight:600;color:#111827}
 .an-ed-bar button{padding:.15rem .45rem;font-size:.8rem}
 .an-ed-text{outline:none;padding:.25rem;border-radius:4px}
+/* Hunt 11: editable heading blocks were 33-41px tall at phone
+   widths — under the 44px tap-target bar. */
+@media (max-width:700px){.an-ed-text{min-height:44px;box-sizing:border-box}}
 .an-ed-text:focus{background:#eff6ff}
 .an-ed-text:empty::before{content:"Empty — click to type";color:#9ca3af}
 /* Hunt 7: the canvas hero title is an h2 now (one h1 per page), but

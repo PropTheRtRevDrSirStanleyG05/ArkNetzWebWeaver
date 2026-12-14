@@ -9,7 +9,7 @@
 
 import { CachedFetcher, createIndexedDBStore, createMemoryCacheStore } from "./lib/cache.js";
 import { RegistryResolver, siteZstUrl } from "./lib/registry.js";
-import { installArknetzLinkInterceptor, renderSiteDocument } from "./lib/renderer.js";
+import { escapeHtml, installArknetzLinkInterceptor, renderSiteDocument } from "./lib/renderer.js";
 import {
   AppSaveBridge,
   createAppBridgeTokensForSite,
@@ -266,18 +266,16 @@ function cloneDoc(doc: SiteDocument): SiteDocument {
 
 function parseAddress(raw: string): { kind: "demo" | "domain" | "https"; value: string; path: string } {
   const s = raw.trim();
-  if (s === "home" || s === "arknetz://welcome.arknetz") return { kind: "demo", value: s, path: "" };
-  if (s.startsWith("arknetz://")) {
-    // A path on the bundled demo domain is a sub-page of the demo
-    // site (hunt 4: it used to resolve to the demo root and the
-    // reader re-rendered the same home document, so the address
-    // changed and the content never did).
-    const host = s.slice("arknetz://".length).split("/")[0] as string;
-    if (host === DEMO_SITE.domain) return { kind: "demo", value: s, path: pageSlugForAddress(s, host) };
-    return { kind: "domain", value: host, path: pageSlugForAddress(s, host) };
-  }
+  if (s === "home") return { kind: "demo", value: s, path: "" };
   if (s.startsWith("https://")) return { kind: "https", value: s, path: "" };
-  return { kind: "domain", value: s, path: "" };
+  // Hunt 11: a bare "domain/about" (no scheme) used to be treated
+  // as one invalid domain string; hosts are case-insensitive, so
+  // normalise the host part and keep the sub-page path.
+  const rest = s.startsWith("arknetz://") ? s.slice("arknetz://".length) : s;
+  const host = (rest.split("/")[0] ?? "").toLowerCase();
+  const path = pageSlugForAddress(`arknetz://${host}${rest.slice((rest.split("/")[0] ?? "").length)}`, host);
+  if (host === DEMO_SITE.domain) return { kind: "demo", value: s, path };
+  return { kind: "domain", value: host, path };
 }
 
 /** Render a site document with save-bridge sessions for its sandboxed
@@ -313,7 +311,9 @@ function renderSiteWithSaveBridge(site: SiteDocument): string {
   }
 }
 
+let renderCurrentSeq = 0;
 async function renderCurrent(): Promise<void> {
+  const seq = ++renderCurrentSeq;
   const reader = $("reader");
   const tab = tabs.active();
   if (!tab) return;
@@ -344,10 +344,10 @@ async function renderCurrent(): Promise<void> {
   }
   if (parsed.kind === "https") {
     currentSiteOwner = null;
-    reader.innerHTML = `<p>External link — opened in the system browser in the Tauri app. <a href="${parsed.value}">${parsed.value}</a></p>`;
+    reader.innerHTML = `<p>External link — opened in the system browser in the Tauri app. <a href="${escapeHtml(parsed.value)}">${escapeHtml(parsed.value)}</a></p>`;
     return;
   }
-  reader.innerHTML = `<p>Loading ${parsed.value}…</p>`;
+  reader.innerHTML = `<p>Loading ${escapeHtml(parsed.value)}…</p>`;
   try {
     // Phase 2 P2P: try a peer first, then the CDN. loadSiteViaPeer
     // returns null whenever P2P cannot serve (off, unsigned, no
@@ -383,9 +383,11 @@ async function renderCurrent(): Promise<void> {
       // (When the registration itself came from the archive, the
       // resolution note above already carries that label.)
       if (loaded.siteSnapshot && loaded.viaKind !== "wayback") {
-        resolutionNote += `<p class="an-note">Archived copy — the live site could not be reached, so this page was restored from a Wayback Machine snapshot dated ${loaded.siteSnapshot.displayDate}. This is not the live site.</p>`;
+        resolutionNote += `<p class="an-note">Archived copy — the live site could not be reached, so this page was restored from a Wayback Machine snapshot dated ${escapeHtml(loaded.siteSnapshot.displayDate)}. This is not the live site.</p>`;
       }
     }
+    // Hunt 11: a slow load must not overwrite a newer navigation.
+    if (seq !== renderCurrentSeq) return;
     const page = sitePageForPath(site, parsed.path);
     currentDoc = cloneDoc(page);
     // Hunt 6: warm the media cache for this site (see the demo path).
@@ -402,8 +404,9 @@ async function renderCurrent(): Promise<void> {
     }
     reader.innerHTML = resolutionNote + renderSiteWithSaveBridge(page);
   } catch (err) {
+    if (seq !== renderCurrentSeq) return;
     currentSiteOwner = null;
-    reader.innerHTML = `<h1>Could not load ${parsed.value}</h1><p>${friendlyErrorMessage(err, "that site")}</p><p class="an-note">The central registry repos do not exist yet (licence decision pending). Until they do, only the demo site resolves — check the address and try again, or open the demo site from the address bar.</p>`;
+    reader.innerHTML = `<h1>Could not load ${escapeHtml(parsed.value)}</h1><p>${escapeHtml(friendlyErrorMessage(err, "that site"))}</p><p class="an-note">The central registry repos do not exist yet (licence decision pending). Until they do, only the demo site resolves — check the address and try again, or open the demo site from the address bar.</p>`;
   }
 }
 
@@ -595,7 +598,7 @@ async function sendProtocolMail(
   } catch (err) {
     return { ok: false, message: friendlyErrorMessage(err, "mail delivery") };
   }
-  if (plan.kind === "unknown-lists") {
+  if (plan.kind === "unknown-lists" || plan.kind === "no-recipients") {
     return { ok: false, message: plan.previewCopy ?? "That mailing list could not be found — the message was not sent." };
   }
   const sendDraft = plan.draft;
@@ -1403,7 +1406,7 @@ async function init(): Promise<void> {
         },
         (done) => {
           if (done.status === "ready") {
-            statusEl.innerHTML = `Uploaded to the Internet Archive: <a href="${done.hotlink}">${done.hotlink}</a> — the post stores only this hotlink.`;
+            statusEl.innerHTML = `Uploaded to the Internet Archive: <a href="${escapeHtml(done.hotlink)}">${escapeHtml(done.hotlink)}</a> — the post stores only this hotlink.`;
           } else if (done.status === "failed") {
             statusEl.textContent = "Upload failed — your local copy is kept, retry later. Nothing was lost.";
           }
