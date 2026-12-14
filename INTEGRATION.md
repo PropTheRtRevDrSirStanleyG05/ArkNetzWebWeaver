@@ -3815,3 +3815,52 @@ section, "Resolved via …" attribution, and the archived-site label
 in the running app. APK install of a build containing these fixes —
 none built here (no `tauri build` was run; the release is held until
 he says go).
+
+## Bug hunt 11 — regression sweep + remaining panels, 2026-12-13
+
+Hunt 10 fully on main (remote head `6445fa97`); verified batches
+pushed as they landed. No release/tag/version bump; v0.5.1 Latest.
+Full record: `qa-screenshots/hunt11/HUNT11-NOTES.md`.
+
+- Regression: all hunt-10 changes hold; **12 adjacent defects
+  fixed** (nested mailing lists recursive + cycle guard,
+  no-recipients plan + send refusal, corrupt list plain fallback,
+  per-entry list parse, live wrong-domain site doc refused,
+  invalid mirror URI recorded, IA JSON-null, search NFC, NaN watch
+  progress, allowed_paths `%2e%2e` decode).
+- Panels-A (Mail/ArkDrive/P2P/Calls live 360/390/412/1280, 0
+  errors/overflow/sub-44px): **24 defects fixed** (focus retention,
+  peer-ID rotate display, recording final chunk, screen-share leak,
+  mixer NaN score, peer-ad expiry, reply-all/threading/contacts
+  rollback, drive splitBytes loop/IV/manifest cycles/progress).
+- Panels-B (Moderation/Browse/Builder): **26 grouped defects
+  fixed** (moderation sub-page + tier-override leaks, renderer
+  `</style>`/attribute injection, constructor-slug crash, address
+  HTML injection, races, apps.embed gate bypass incl. nested/
+  sub-page, addPage body, publish raw errors, editor a11y);
+  Builder audit 54 issues/width → 0. Coordinator: master badge
+  case-insensitive.
+- Quiet-load perf (load 1.16→0.76): FCP 36–40 ms, panel switch
+  4.1–11.0 ms, typing 30–33.4 ms/key — parity with hunt 9;
+  transferred 1,597 KiB/110 res; dist 5,411,963 B; editor bar
+  531/627px at 360px exact. Offline bundle open verified live via
+  in-page File (CDP file-input kills renderer — harness limit).
+- Merged battery **1053 pass, 0 fail** (992 + 61). `tsc` clean;
+  cargo check/test green (1 pre-existing warning). No env repair.
+- Pushes (push-files, sync-base checked, byte-verified, sync
+  record appended; record first repaired with confirmed `6445fa97`
+  entry): regression 9 → `2c34d9b5`; panels-a 15 → `e7a7758e`;
+  panels-b 10 → `343b28c2`; shared 5 → `fa679f0b`; this record →
+  final head (HUNT11-NOTES.md). Local commits `2e3befb`, `4d481d0`,
+  `4eaca1c`, `c08bfd1`, plus this record.
+
+### Still needs Stanley's phone
+
+Real IA bytes/media cache; phone-saved bundle open; sign-in end to
+end; Pixel dropdown; Continue Watching/My List reload; live Time
+Machine; live domain claim; real-peer collab/mail/vault/calls incl.
+mixer banner + recording; real P2P; populated PooledDrive; real
+mail send incl. nested lists + large-list outbox; staged
+sub-delegations; editor bar/gear real 360px; Root Registries,
+Resolved-via, archived label, Moderation master view in app. APK
+with fixes — none built (release held until he says go).
