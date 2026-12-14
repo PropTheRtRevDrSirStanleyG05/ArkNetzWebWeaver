@@ -247,7 +247,9 @@ export async function fetchIaPlayCount(
     // caller — the contract is a reason, never a throw.
     return { plays: null, skipped: false, reason: `archive.org sent an unreadable reply for item "${itemId}" — the play count is unavailable right now.` };
   }
-  if (typeof body.downloads !== "number" || !Number.isFinite(body.downloads) || body.downloads < 0) {
+  // Hunt 11: a JSON "null" body parsed fine, then body.downloads
+  // threw the raw TypeError hunt 10 removed for non-JSON bodies.
+  if (typeof body !== "object" || body === null || typeof body.downloads !== "number" || !Number.isFinite(body.downloads) || body.downloads < 0) {
     return { plays: null, skipped: false, reason: `IA metadata for "${itemId}" has no download count yet.` };
   }
   return { plays: body.downloads, skipped: false };

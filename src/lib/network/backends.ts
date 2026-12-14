@@ -814,8 +814,12 @@ export async function readWithMirrors(
   const attempts: MirrorAttempt[] = [];
   for (const uri of uris) {
     const started = Date.now();
-    const url = backendFor(uri).readUrl(uri);
+    // Hunt 11: backendFor/readUrl used to run outside the try, so one
+    // invalid mirror URI threw raw and later, good mirrors were never
+    // tried. An unparseable URI is just a failed attempt.
+    let url = "";
     try {
+      url = backendFor(uri).readUrl(uri);
       const result = await backendFor(uri).read(uri, fetchFn, {
         timeoutMs,
       });

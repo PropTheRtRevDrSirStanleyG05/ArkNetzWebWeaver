@@ -857,18 +857,32 @@ export class RegistryResolver {
     entry: RegistryEntry,
   ): Promise<{ site: SiteDocument; siteSnapshot?: LoadedSite["siteSnapshot"] }> {
     const backends = [entry.backend, ...(entry.mirrors ?? [])];
+    // Hunt 11: the archived-doc path already refused a document for a
+    // different domain, but the live path served one as this site —
+    // a wrong/hijacked backend or mirror repo could put someone
+    // else's page under this domain, labelled live. A domain
+    // mismatch is a backend failure: next mirror, then the archive.
+    const checkedSite = (raw: unknown): SiteDocument => {
+      const site = parseSiteDocument(raw);
+      if (site.domain.toLowerCase() !== entry.domain.toLowerCase()) {
+        throw new Error(
+          `site document is for ${site.domain}, not ${entry.domain} — refusing it`,
+        );
+      }
+      return site;
+    };
     for (const backend of backends) {
       try {
         const zstUrl = siteZstUrl({ ...entry, backend });
         assertRawReadUrl(zstUrl);
         const zst = await this.fetcher.fetchBytes(zstUrl);
         if (zst.bytes) {
-          return { site: parseSiteDocument(await decompressJson(zst.bytes)) };
+          return { site: checkedSite(await decompressJson(zst.bytes)) };
         }
         const url = siteRawUrl({ ...entry, backend });
         assertRawReadUrl(url);
         const res = await this.fetcher.fetch(url);
-        return { site: parseSiteDocument(JSON.parse(res.body)) };
+        return { site: checkedSite(JSON.parse(res.body)) };
       } catch {
         // This backend failed; try the next mirror, then the archive.
       }
@@ -898,7 +912,7 @@ export class RegistryResolver {
             // The primary answered after all (e.g. a cached plain
             // copy). Only the plain form is usable as text; the live
             // .zst bytes path above already had its chance.
-            if (!zst) return { site: parseSiteDocument(JSON.parse(result.body)) };
+            if (!zst) return { site: checkedSite(JSON.parse(result.body)) };
             continue;
           }
           const snapshot = result.snapshot;

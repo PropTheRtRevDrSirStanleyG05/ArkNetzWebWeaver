@@ -357,8 +357,11 @@ export interface MailSendPlan {
    *  large: expanded recipient count reached the large-list
    *  threshold — store the payload once, deliver pointers.
    *  unknown-lists: a list-looking address is not a known list —
-   *  refuse the send (previewCopy says why) and keep the draft. */
-  kind: "direct" | "expanded" | "large" | "unknown-lists";
+   *  refuse the send (previewCopy says why) and keep the draft.
+   *  no-recipients: every list expanded to nobody (empty, or only
+   *  the sender) — refuse the send the same way (hunt 11; it used
+   *  to plan an "expanded" send to 0 people). */
+  kind: "direct" | "expanded" | "large" | "unknown-lists" | "no-recipients";
   /** The draft to seal/send: list addresses replaced by their
    *  members, field by field (a BCC list stays BCC, so its members
    *  stay hidden from the other recipients). For "direct" this is
@@ -403,13 +406,27 @@ export function planMailSend(draft: MailDraft, store: MailListStore): MailSendPl
       addresses,
       draft.from,
     );
-    unknownLists.push(...unknown);
+    for (const u of unknown) {
+      if (!unknownLists.some((x) => x.toLowerCase() === u.toLowerCase())) {
+        unknownLists.push(u);
+      }
+    }
     for (const address of addresses) {
       const list = store.lookup(address);
       if (!list) continue;
-      const members = list.members.filter(
-        (m) => m.toLowerCase() !== draft.from.toLowerCase() && !seen.has(m.toLowerCase()),
-      );
+      // The same list named again (another field, or twice in one)
+      // is one expansion — hunt 11: it used to add a second entry
+      // whose members were all already seen, previewing as the list
+      // "will go to 0 people".
+      if (expansions.some((e) => e.list.toLowerCase() === list.address.toLowerCase())) {
+        continue;
+      }
+      // Members through any nested lists, not just the top level.
+      const members = store
+        .expandList(list.address)
+        .members.filter(
+          (m) => m.toLowerCase() !== draft.from.toLowerCase() && !seen.has(m.toLowerCase()),
+        );
       expansions.push({ list: list.address, name: list.name, field, members });
       for (const m of members) seen.add(m.toLowerCase());
     }
@@ -456,12 +473,26 @@ export function planMailSend(draft: MailDraft, store: MailListStore): MailSendPl
     };
   }
   const expandedDraft: MailDraft = { ...draft, ...expandedFields };
+  if (recipientCount === 0) {
+    const names = expansions.map((e) => e.list).join(", ");
+    return {
+      kind: "no-recipients",
+      draft,
+      expansions,
+      unknownLists,
+      recipients,
+      recipientCount,
+      previewCopy:
+        `${names} ${expansions.length === 1 ? "is a mailing list" : "are mailing lists"}, ` +
+        `but nobody would receive this message — the list is empty, or you are its only member. ` +
+        `Add a recipient, or remove the list — the message will not send to nobody.`,
+    };
+  }
   const large = isLargeList(recipientCount);
-  const parts = expansions.map(
-    (e) =>
-      `${e.list} is a mailing list — it will go to ${peopleCopy(e.members.length)}` +
-      (e.members.length > 0 ? `: ${nameListCopy(e.members)}` : "") +
-      ".",
+  const parts = expansions.map((e) =>
+    e.members.length > 0
+      ? `${e.list} is a mailing list — it will go to ${peopleCopy(e.members.length)}: ${nameListCopy(e.members)}.`
+      : `${e.list} is a mailing list, but it adds no recipients here (everyone on it is you, or is already addressed).`,
   );
   parts.push(`In total this message will go to ${peopleCopy(recipientCount)}.`);
   if (large) {

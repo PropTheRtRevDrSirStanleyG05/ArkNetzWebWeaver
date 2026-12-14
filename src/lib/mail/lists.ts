@@ -115,6 +115,41 @@ export class MailListStore {
     return [...list.members];
   }
 
+  /** Expand one known list to the people on it, following lists
+   *  nested inside it (hunt 11: a member that is itself a list used
+   *  to be mailed as if it were a person — the preview promised
+   *  delivery to the list address and the seal then failed for want
+   *  of a key, or worse, sealed to an address nobody opens). Cycles
+   *  (staff lists team, team lists staff) terminate: each list is
+   *  followed once. A member that looks like a list but is not a
+   *  known list is reported in unknownLists, exactly like a
+   *  list-looking direct address, so nobody is silently missed. */
+  expandList(address: MailAddress): { members: MailAddress[]; unknownLists: MailAddress[] } {
+    const members: MailAddress[] = [];
+    const unknownLists: MailAddress[] = [];
+    const seenPeople = new Set<string>();
+    const seenLists = new Set<string>();
+    const walk = (list: MailingList): void => {
+      const key = list.address.toLowerCase();
+      if (seenLists.has(key)) return;
+      seenLists.add(key);
+      for (const member of list.members) {
+        const nested = this.lookup(member);
+        if (nested) {
+          walk(nested);
+        } else if (member.includes("@") && this.looksLikeListAddress(member)) {
+          if (!unknownLists.includes(member)) unknownLists.push(member);
+        } else if (!seenPeople.has(member)) {
+          seenPeople.add(member);
+          members.push(member);
+        }
+      }
+    };
+    const root = this.lookup(address);
+    if (root) walk(root);
+    return { members, unknownLists };
+  }
+
   /** Expand a mixed recipient list: list addresses expand in place,
    *  direct addresses pass through. Returns the expanded recipients
    *  plus the list addresses that were unknown (so the UI can report
@@ -127,19 +162,26 @@ export class MailListStore {
     const recipients: string[] = [];
     const unknownLists: MailAddress[] = [];
     const seen = new Set<string>([sender.toLowerCase()]);
+    const reportUnknown = (addr: MailAddress): void => {
+      if (!unknownLists.some((u) => u.toLowerCase() === addr.toLowerCase())) {
+        unknownLists.push(addr);
+      }
+    };
     for (const raw of addresses) {
       const addr = raw.trim().toLowerCase();
       if (!addr || seen.has(addr)) continue;
       const list = this.lookup(addr);
       if (list) {
-        for (const m of list.members) {
+        const expanded = this.expandList(addr);
+        for (const unknown of expanded.unknownLists) reportUnknown(unknown);
+        for (const m of expanded.members) {
           if (!seen.has(m)) {
             seen.add(m);
             recipients.push(m);
           }
         }
       } else if (addr.includes("@") && this.looksLikeListAddress(addr)) {
-        unknownLists.push(raw);
+        reportUnknown(raw.trim() as MailAddress);
       } else {
         seen.add(addr);
         recipients.push(addr);
@@ -292,6 +334,31 @@ export async function verifyPointerPayload(
   }
 }
 
+/** Parse a fetched pointer payload into its envelope, refusing
+ *  plainly when it is not one. Hunt 11: a payload of JSON "null"
+ *  (hash and size matching a crafted pointer) crashed with a raw
+ *  TypeError on envelope.messageId instead of the plain refusal. */
+function parsePointerEnvelope(
+  payloadJson: string,
+  expectedMessageId: string,
+): EncryptedMailEnvelope {
+  let envelope: unknown;
+  try {
+    envelope = JSON.parse(payloadJson);
+  } catch {
+    throw new Error("stored mail payload is not valid JSON — refusing it");
+  }
+  if (typeof envelope !== "object" || envelope === null || Array.isArray(envelope)) {
+    throw new Error("stored mail payload is not a mail envelope — refusing it");
+  }
+  if ((envelope as EncryptedMailEnvelope).messageId !== expectedMessageId) {
+    throw new Error(
+      "stored mail payload messageId does not match the pointer — refusing it",
+    );
+  }
+  return envelope as EncryptedMailEnvelope;
+}
+
 /** Resolve a pointer delivery: verify the fetched payload against
  *  the pointer (hash + size + messageId), then open it for the
  *  recipient. `payloadJson` is the stored payload fetched from
@@ -311,17 +378,7 @@ export async function openPointerMail(
     );
   }
   await verifyPointerPayload(delivery.pointer, payloadJson);
-  let envelope: EncryptedMailEnvelope;
-  try {
-    envelope = JSON.parse(payloadJson) as EncryptedMailEnvelope;
-  } catch {
-    throw new Error("stored mail payload is not valid JSON — refusing it");
-  }
-  if (envelope.messageId !== delivery.pointer.messageId) {
-    throw new Error(
-      "stored mail payload messageId does not match the pointer — refusing it",
-    );
-  }
+  const envelope = parsePointerEnvelope(payloadJson, delivery.pointer.messageId);
   return openMail(envelope, recipientAddress, recipientPrivateKey);
 }
 
@@ -365,13 +422,45 @@ export async function loadMailListStore(
     try {
       const urls = mailListsUrls(await resolveBackend(domain));
       if (!urls) continue;
+      // Hunt 11: a corrupt .zst used to lose the domain's lists even
+      // when a readable plain mail_lists.json sat beside it, and one
+      // malformed entry lost every other list in the file. Try the
+      // plain form when the .zst does not parse, and keep the entries
+      // that do parse (parseMailLists stays strict for callers that
+      // want loud validation; loading for compose must not break
+      // direct mail or hide the good lists).
+      const parseLenient = (raw: unknown): MailingList[] | null => {
+        if (typeof raw !== "object" || raw === null) return null;
+        const entries = (raw as Record<string, unknown>).lists;
+        if (!Array.isArray(entries)) return null;
+        const out: MailingList[] = [];
+        for (const entry of entries) {
+          try {
+            out.push(parseMailingList(entry));
+          } catch {
+            // Skip the malformed entry; keep the rest.
+          }
+        }
+        return out;
+      };
       let lists: MailingList[] | null = null;
       const bytes = await io.fetchBytes(urls.zstUrl).catch(() => null);
       if (bytes) {
-        lists = parseMailLists(await decompressJson(bytes));
-      } else {
+        try {
+          lists = parseLenient(await decompressJson(bytes));
+        } catch {
+          lists = null;
+        }
+      }
+      if (!lists) {
         const text = await io.fetchText(urls.plainUrl).catch(() => null);
-        if (text) lists = parseMailLists(JSON.parse(text));
+        if (text) {
+          try {
+            lists = parseLenient(JSON.parse(text));
+          } catch {
+            lists = null;
+          }
+        }
       }
       for (const list of lists ?? []) {
         if (list.address.toLowerCase().endsWith(`@${domain}`)) store.add(list);
@@ -411,16 +500,6 @@ export async function envelopeFromPointerDelivery(
     );
   }
   await verifyPointerPayload(delivery.pointer, payloadJson);
-  let envelope: EncryptedMailEnvelope;
-  try {
-    envelope = JSON.parse(payloadJson) as EncryptedMailEnvelope;
-  } catch {
-    throw new Error("stored mail payload is not valid JSON — refusing it");
-  }
-  if (envelope.messageId !== delivery.pointer.messageId) {
-    throw new Error(
-      "stored mail payload messageId does not match the pointer — refusing it",
-    );
-  }
+  const envelope = parsePointerEnvelope(payloadJson, delivery.pointer.messageId);
   return envelope;
 }

@@ -223,19 +223,25 @@ export async function saveProgress(
   durationSeconds: number,
   now = Date.now(),
 ): Promise<WatchProgress> {
-  const position = Math.max(0, Math.min(positionSeconds, durationSeconds));
+  // Hunt 11: a NaN position (a player reporting currentTime before
+  // metadata loads) stored NaN, and resume then showed NaN percent /
+  // remaining; an Infinity duration did the same to remaining.
+  const duration = Number.isFinite(durationSeconds) ? Math.max(0, durationSeconds) : 0;
+  const position = Number.isFinite(positionSeconds)
+    ? Math.max(0, Math.min(positionSeconds, duration || positionSeconds))
+    : 0;
   const progress: WatchProgress = {
     episodeId,
     positionSeconds: position,
-    durationSeconds,
+    durationSeconds: duration,
     // Hunt 10: "within the last 10 seconds" marked a <=10s clip watched
     // at position 0. Watched needs real progress: past the halfway
     // point and into the final 10 seconds (credits).
     watched:
-      durationSeconds > 0 &&
+      duration > 0 &&
       position > 0 &&
-      position >= durationSeconds - 10 &&
-      position >= durationSeconds / 2,
+      position >= duration - 10 &&
+      position >= duration / 2,
     updatedAt: now,
   };
   await store.put(progress);
@@ -250,11 +256,13 @@ export async function resumePosition(
 ): Promise<{ positionSeconds: number; formatted: string; percent: number; remainingSeconds: number } | null> {
   const p = await store.get(episodeId);
   if (!p || p.watched) return null;
+  const position = Number.isFinite(p.positionSeconds) ? Math.max(0, p.positionSeconds) : 0;
+  const duration = Number.isFinite(p.durationSeconds) ? Math.max(0, p.durationSeconds) : 0;
   return {
-    positionSeconds: p.positionSeconds,
-    formatted: formatTimestamp(p.positionSeconds),
-    percent: p.durationSeconds > 0 ? Math.min(100, Math.max(0, Math.round((p.positionSeconds / p.durationSeconds) * 100))) : 0,
-    remainingSeconds: Math.max(0, p.durationSeconds - p.positionSeconds),
+    positionSeconds: position,
+    formatted: formatTimestamp(position),
+    percent: duration > 0 ? Math.min(100, Math.max(0, Math.round((position / duration) * 100))) : 0,
+    remainingSeconds: Math.max(0, duration - position),
   };
 }
 

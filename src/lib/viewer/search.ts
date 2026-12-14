@@ -264,6 +264,11 @@ export function tokenize(text: string): string[] {
   // tokenise to ["caf"], so accented titles could never be found by
   // their real name.
   return text
+    // Hunt 11: NFC first — a decomposed accent (e + combining ´,
+    // as some keyboards/IMEs emit) tokenised to "cafe" while the
+    // precomposed title indexed as "café", so the site was
+    // unfindable by its real name depending on how it was typed.
+    .normalize("NFC")
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter((t) => t.length > 1 && !STOPWORDS.has(t));

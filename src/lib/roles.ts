@@ -61,8 +61,18 @@ export function canEditPath(role: TeamRole, path: string): boolean {
   const patterns = role.allowedPaths ?? [];
   if (patterns.length === 0) return false;
   const normalize = (value: string): string => {
+    // Hunt 11: decode percent-escapes first, so "blog/%2e%2e/about"
+    // normalises like "blog/../about" instead of slipping past the
+    // prefix check to a caller that decodes later. A malformed
+    // escape keeps the raw value (still prefix-checked as-is).
+    let decoded = value;
+    try {
+      decoded = decodeURIComponent(value);
+    } catch {
+      decoded = value;
+    }
     const parts: string[] = [];
-    for (const part of value.split("/")) {
+    for (const part of decoded.split("/")) {
       if (!part || part === ".") continue;
       if (part === "..") parts.pop();
       else parts.push(part);
