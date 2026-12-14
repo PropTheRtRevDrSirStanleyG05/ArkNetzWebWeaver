@@ -14,6 +14,12 @@ export { VAULT_CHUNK_SIZE };
 /** Split bytes into 10 MB chunks. 0 bytes -> 0 chunks; exactly 10 MB ->
  *  1 chunk; 10 MB + 1 byte -> 2 chunks. */
 export async function splitBytes(data: Uint8Array, chunkSize: number = VAULT_CHUNK_SIZE): Promise<Chunk[]> {
+  // Hunt 11: chunkSize 0/negative/NaN looped forever (offset never
+  // advanced past the data).
+  if (!Number.isFinite(chunkSize) || chunkSize < 1) {
+    throw new Error(`chunk size must be a positive number of bytes, got ${chunkSize}`);
+  }
+  chunkSize = Math.floor(chunkSize);
   const chunks: Chunk[] = [];
   for (let offset = 0, index = 0; offset < data.length; offset += chunkSize, index++) {
     const plaintext = data.slice(offset, Math.min(offset + chunkSize, data.length));
@@ -113,6 +119,9 @@ export function chunksNeedingUpload(chunks: Chunk[], knownHashes: ReadonlySet<st
 
 /** Serialise one encrypted chunk for storage: iv(12) | ciphertext. */
 export function packStoredChunk(iv: Uint8Array, ciphertext: Uint8Array): Uint8Array {
+  // Reassembly slices the first 12 bytes as the IV — any other IV
+  // length would silently corrupt the stored chunk.
+  if (iv.length !== 12) throw new Error(`chunk IV must be 12 bytes, got ${iv.length}`);
   const out = new Uint8Array(iv.length + ciphertext.length);
   out.set(iv, 0);
   out.set(ciphertext, iv.length);

@@ -88,7 +88,8 @@ export function parseContactEntry(raw: unknown): ContactEntry {
     displayName: typeof e.displayName === "string" ? e.displayName : undefined,
     publicKeyJwk: jwk as JsonWebKey,
     githubUser: typeof e.githubUser === "string" ? e.githubUser : undefined,
-    updatedAt: typeof e.updatedAt === "number" ? e.updatedAt : 0,
+    updatedAt:
+      typeof e.updatedAt === "number" && Number.isFinite(e.updatedAt) ? e.updatedAt : 0,
   };
 }
 
@@ -141,7 +142,13 @@ export class ContactsDirectory {
   }
 
   add(entry: ContactEntry): void {
-    this.byAddress.set(entry.address.toLowerCase(), parseContactEntry(entry));
+    const parsed = parseContactEntry(entry);
+    const key = parsed.address.toLowerCase();
+    const existing = this.byAddress.get(key);
+    // Hunt 11: a stale shard overwrote a newer entry, rolling a
+    // rotated public key back to the old one.
+    if (existing && existing.updatedAt > parsed.updatedAt) return;
+    this.byAddress.set(key, parsed);
   }
 
   /** Add a whole shard's entries; returns how many were new. */
@@ -184,7 +191,8 @@ export class ContactsDirectory {
     scored.sort(
       (a, b) => a.score - b.score || a.entry.address.localeCompare(b.entry.address),
     );
-    return scored.slice(0, limit).map((s) => s.entry);
+    const cap = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 20;
+    return scored.slice(0, cap).map((s) => s.entry);
   }
 
   all(): ContactEntry[] {

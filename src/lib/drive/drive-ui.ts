@@ -37,7 +37,9 @@ export const IA_WM_EXCLUDED_COPY =
   "Internet Archive and Wikimedia are not vault targets: both are for public cultural and educational material only, and uploading encrypted personal files would break their terms. ArkDrive uses private GitHub, GitLab and Codeberg repos (and Hugging Face for open-science only).";
 
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+  // Hunt 11: NaN rendered "NaN TB", negatives "-5 B".
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   const units = ["KB", "MB", "GB", "TB"];
   let value = bytes;
   let unit = -1;
@@ -49,6 +51,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatDate(timestampMs: number): string {
+  if (!Number.isFinite(timestampMs) || Math.abs(timestampMs) > 8.64e15) return "unknown date";
   return new Date(timestampMs).toLocaleString(undefined, {
     year: "numeric",
     month: "short",
@@ -107,7 +110,9 @@ export function quotaView(usage: VaultUsage): QuotaView {
     usedLabel: formatBytes(usage.usedBytes),
     quotaLabel: formatBytes(usage.quotaBytes),
     remainingLabel: formatBytes(Math.max(0, usage.quotaBytes - usage.usedBytes)),
-    percentUsed: Math.round(usage.usedRatio * 100),
+    percentUsed: Number.isFinite(usage.usedRatio)
+      ? Math.max(0, Math.round(usage.usedRatio * 100))
+      : 0,
     overQuota: usage.usedRatio >= 1,
     notes: quota.notes,
   };
@@ -193,7 +198,12 @@ export function uploadProgressView(
   chunksUploaded: number,
   chunksTotal: number,
 ): { fileName: string; percent: number; detail: string } {
-  const percent = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+  const percent =
+    bytesTotal > 0 && Number.isFinite(bytesDone)
+      ? Math.min(100, Math.max(0, Math.round((bytesDone / bytesTotal) * 100)))
+      : bytesTotal > 0
+        ? 0
+        : 100;
   return {
     fileName,
     percent,
@@ -241,8 +251,8 @@ export function dropUploadProgressView(progress: UploadProgress): DropUploadProg
   const percent =
     progress.stage === "done"
       ? 100
-      : progress.bytesTotal > 0
-        ? Math.round((progress.bytesDone / progress.bytesTotal) * 100)
+      : progress.bytesTotal > 0 && Number.isFinite(progress.bytesDone)
+        ? Math.min(100, Math.max(0, Math.round((progress.bytesDone / progress.bytesTotal) * 100)))
         : 0;
   let detail: string;
   switch (progress.stage) {
@@ -284,10 +294,30 @@ export function dropUploadProgressView(progress: UploadProgress): DropUploadProg
  *  its error; it is never removed. */
 export class DropUploadTracker {
   private readonly items = new Map<string, UploadProgress>();
+  private seq = 0;
+
+  // Hunt 11: two dropped files with the same relative path (two
+  // "notes.txt" from different folders dropped as plain files)
+  // collapsed into one row — counts under-reported and the first
+  // file's result was overwritten. Rows are keyed uniquely; a
+  // progress update lands on the earliest unfinished row for its
+  // path (uploads run in drop order).
+  private keyForUpdate(relativePath: string): string {
+    for (const [key, item] of this.items) {
+      if (item.relativePath === relativePath && item.stage !== "done" && item.stage !== "error") {
+        return key;
+      }
+    }
+    for (const [key, item] of this.items) {
+      if (item.relativePath === relativePath) return key;
+    }
+    return relativePath;
+  }
 
   start(relativePath: string, bytesTotal: number): void {
     const name = relativePath.split("/").filter(Boolean).pop() ?? relativePath;
-    this.items.set(relativePath, {
+    const key = this.items.has(relativePath) ? `${relativePath}#${++this.seq}` : relativePath;
+    this.items.set(key, {
       fileName: name,
       relativePath,
       stage: "queued",
@@ -302,18 +332,19 @@ export class DropUploadTracker {
   /** Feed a VaultManager progress callback straight into the tracker. */
   progressCallback(): (progress: UploadProgress) => void {
     return (progress) => {
-      this.items.set(progress.relativePath, { ...progress });
+      this.update(progress);
     };
   }
 
   update(progress: UploadProgress): void {
-    this.items.set(progress.relativePath, { ...progress });
+    this.items.set(this.keyForUpdate(progress.relativePath), { ...progress });
   }
 
   fail(relativePath: string, error: string, bytesTotal = 0): void {
-    const existing = this.items.get(relativePath);
+    const key = this.keyForUpdate(relativePath);
+    const existing = this.items.get(key);
     const name = existing?.fileName ?? relativePath.split("/").filter(Boolean).pop() ?? relativePath;
-    this.items.set(relativePath, {
+    this.items.set(key, {
       fileName: name,
       relativePath,
       stage: "error",
@@ -327,7 +358,7 @@ export class DropUploadTracker {
   }
 
   get(relativePath: string): UploadProgress | undefined {
-    const found = this.items.get(relativePath);
+    const found = this.items.get(this.keyForUpdate(relativePath));
     return found ? { ...found } : undefined;
   }
 

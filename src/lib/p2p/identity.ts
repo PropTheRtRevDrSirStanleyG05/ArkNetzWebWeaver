@@ -144,16 +144,26 @@ export function parsePeerAd(
       throw new Error("peer ad has a malformed turn field (expected { urls: string[] })");
     }
   }
-  if (typeof a.updatedAt !== "number" || typeof a.expiresAt !== "number") {
-    throw new Error("peer ad has no updatedAt/expiresAt");
+  if (
+    typeof a.updatedAt !== "number" ||
+    typeof a.expiresAt !== "number" ||
+    !Number.isFinite(a.updatedAt) ||
+    !Number.isFinite(a.expiresAt)
+  ) {
+    // Hunt 11: NaN/Infinity passed the typeof check and every
+    // comparison below is false for NaN — such an ad never expired.
+    throw new Error("peer ad has no valid updatedAt/expiresAt");
   }
   if (a.expiresAt <= now) {
     throw new Error("peer ad is expired — ignoring it");
   }
+  if (a.expiresAt <= a.updatedAt || a.expiresAt - a.updatedAt > PEER_AD_TTL_MS) {
+    throw new Error("peer ad lifetime exceeds the 1-hour TTL — ignoring it");
+  }
   if (a.updatedAt > now + PEER_AD_MAX_FUTURE_SKEW_MS) {
     throw new Error("peer ad is dated more than 24 h in the future — ignoring it");
   }
-  return raw as PeerAd;
+  return { ...(raw as PeerAd), address: (a.address as string).toLowerCase() };
 }
 
 /** True when the ad is still usable at `now` (same checks as parse,

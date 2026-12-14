@@ -1056,6 +1056,34 @@ export class LocalCallRecorder {
     }
   }
 
+  /** Stop and resolve with ALL recorded blobs, including the final
+   *  chunk MediaRecorder delivers asynchronously before its stop
+   *  event (hunt 11: synchronous stop() dropped that chunk). */
+  stopAsync(): Promise<Blob[]> {
+    if (!this.recorder) return Promise.resolve(this.stop());
+    const recorder = this.recorder;
+    // Detach first: a recorder whose stop() fires synchronously
+    // must not re-enter stop() and duplicate the final chunk.
+    this.recorder = null;
+    this.recording = false;
+    return new Promise<Blob[]>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        const out = [...this.chunks];
+        this.chunks.length = 0;
+        resolve(out);
+      };
+      recorder.onstop = finish;
+      try {
+        recorder.stop();
+      } catch {
+        finish();
+      }
+    });
+  }
+
   /** Stop recording. Returns the recorded blobs (empty when nothing
    *  was recorded). Consent withdrawal mid-recording must call
    *  this — the session's consent handler in phase 2 wires it. */

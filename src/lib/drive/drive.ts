@@ -133,6 +133,15 @@ export function splitDroppedPath(path: string): { folders: string[]; name: strin
   return { folders: parts, name };
 }
 
+/** A vault entry name is one path segment: "." / ".." / a slash
+ *  would break dropped-path semantics (hunt 11: a dropped file
+ *  literally named ".." was stored as a vault file named ".."). */
+function validateEntryName(clean: string): void {
+  if (clean === "." || clean === ".." || clean.includes("/") || clean.includes("\\")) {
+    throw new Error(`"${clean}" is not a usable file or folder name — names cannot be "." or ".." or contain slashes`);
+  }
+}
+
 export class VaultManager {
   readonly backend: VaultBackend;
   private readonly client: VaultBackendClient;
@@ -209,7 +218,15 @@ export class VaultManager {
       throw new Error("vault manifest decrypted but is not valid Zstd JSON — the vault is corrupt");
     }
     const manifest = parsed as VaultManifest;
-    if (manifest.version !== 1 || !Array.isArray(manifest.entries) || typeof manifest.chunks !== "object") {
+    if (
+      manifest.version !== 1 ||
+      !Array.isArray(manifest.entries) ||
+      typeof manifest.chunks !== "object" ||
+      manifest.chunks === null ||
+      Array.isArray(manifest.chunks)
+    ) {
+      // Hunt 11: chunks:null passed the typeof check and crashed
+      // later with a raw TypeError on Object.keys(null).
       throw new Error("vault manifest has an unknown shape — this client cannot open it");
     }
     if (kdf === "pbkdf2") {
@@ -349,6 +366,7 @@ export class VaultManager {
     const { key, manifest } = this.requireOpen();
     const clean = name.trim();
     if (!clean) throw new Error("folder name cannot be empty");
+    validateEntryName(clean);
     if (parentId !== null) {
       const parent = this.findEntry(parentId);
       if (parent.kind !== "folder") throw new Error("a file cannot contain a folder");
@@ -375,6 +393,7 @@ export class VaultManager {
     const entry = this.findEntry(id);
     const clean = newName.trim();
     if (!clean) throw new Error("name cannot be empty");
+    validateEntryName(clean);
     if (await this.siblingNameTaken(entry.parentId, clean, id)) {
       throw new Error(`a file or folder named "${clean}" already exists here — pick a different name`);
     }
@@ -392,8 +411,13 @@ export class VaultManager {
       if (entry.kind === "folder") {
         // Never move a folder into itself or one of its descendants.
         let cursor: string | null = newParentId;
+        const seenAncestors = new Set<string>();
         while (cursor !== null) {
           if (cursor === id) throw new Error("cannot move a folder into itself or one of its own subfolders");
+          // Hunt 11: a pre-existing parent cycle in a corrupt
+          // manifest looped here forever.
+          if (seenAncestors.has(cursor)) throw new Error("this folder's parent chain is corrupt (it loops) — the vault manifest needs repair before moving");
+          seenAncestors.add(cursor);
           cursor = this.findEntry(cursor).parentId;
         }
       }
@@ -433,6 +457,7 @@ export class VaultManager {
     const { key, manifest } = this.requireOpen();
     const clean = name.trim();
     if (!clean) throw new Error("file name cannot be empty");
+    validateEntryName(clean);
     if (parentId !== null) {
       const parent = this.findEntry(parentId);
       if (parent.kind !== "folder") throw new Error("a file cannot contain files");
@@ -480,7 +505,7 @@ export class VaultManager {
           chunkIds.push(existing.blobId);
           existing.refCount++;
           chunksDone++;
-          emit("uploading", data.length, chunksDone, chunks.length, chunks.length - toUpload.length);
+          emit("uploading", chunks.length ? Math.floor((data.length * chunksDone) / chunks.length) : data.length, chunksDone, chunks.length, chunks.length - toUpload.length);
           continue;
         }
         const encrypted = await encryptChunk(key, chunk);
@@ -503,7 +528,7 @@ export class VaultManager {
         chunkIds.push(encrypted.blobId);
         chunksUploaded++;
         chunksDone++;
-        emit("uploading", data.length, chunksDone, chunks.length, chunks.length - toUpload.length);
+        emit("uploading", chunks.length ? Math.floor((data.length * chunksDone) / chunks.length) : data.length, chunksDone, chunks.length, chunks.length - toUpload.length);
       }
       const now = Date.now();
       const entry: VaultEntry = {
@@ -753,9 +778,13 @@ export class VaultManager {
   private descendantsOf(id: string): VaultEntry[] {
     const { manifest } = this.requireOpen();
     const out: VaultEntry[] = [];
+    // Hunt 11: a parent cycle in a corrupt manifest recursed until
+    // stack overflow on prepare/confirm delete.
+    const visited = new Set<string>([id]);
     const walk = (parentId: string): void => {
       for (const entry of manifest.entries) {
-        if (entry.parentId === parentId) {
+        if (entry.parentId === parentId && !visited.has(entry.id)) {
+          visited.add(entry.id);
           out.push(entry);
           if (entry.kind === "folder") walk(entry.id);
         }

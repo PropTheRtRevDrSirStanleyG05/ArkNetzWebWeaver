@@ -61,6 +61,8 @@ export interface InboxViewModel {
 }
 
 export function formatSentAt(sentAt: number, now = Date.now()): string {
+  // Hunt 11: a corrupt envelope sentAt rendered "Invalid Date".
+  if (!Number.isFinite(sentAt) || Math.abs(sentAt) > 8.64e15) return "unknown date";
   const d = new Date(sentAt);
   const today = new Date(now).toDateString() === d.toDateString();
   if (today) {
@@ -76,7 +78,8 @@ export function formatSentAt(sentAt: number, now = Date.now()): string {
 
 export function snippetOf(body: string, maxChars = 120): string {
   const flat = body.replace(/\s+/g, " ").trim();
-  return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1)}…`;
+  const cap = Number.isFinite(maxChars) ? Math.max(1, Math.floor(maxChars)) : 120;
+  return flat.length <= cap ? flat : `${flat.slice(0, cap - 1)}…`;
 }
 
 /** Inbox list view model: newest first, with unread counts and

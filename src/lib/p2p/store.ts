@@ -13,6 +13,7 @@
 // with a fresh one — never derived from a login or address.
 
 import { generatePeerId, isValidPeerId } from "./identity.js";
+import { isValidDomain } from "../types.js";
 import { defaultMediaSettings, defaultP2PSettings } from "./types.js";
 import type { MediaSettings, P2PSettings } from "./types.js";
 
@@ -66,7 +67,7 @@ export function normalizeP2PSettings(raw: unknown): P2PSettings {
     drive: bool("drive", d.drive),
     serveSites: bool("serveSites", d.serveSites),
     maxPeers:
-      typeof s.maxPeers === "number" && Number.isFinite(s.maxPeers) && s.maxPeers > 0
+      typeof s.maxPeers === "number" && Number.isFinite(s.maxPeers) && Math.floor(s.maxPeers) >= 1
         ? Math.floor(s.maxPeers)
         : d.maxPeers,
     maxUploadKBps:
@@ -84,8 +85,11 @@ export function normalizeP2PSettings(raw: unknown): P2PSettings {
           : d.turn.provider,
       apiKey: typeof turnRaw.apiKey === "string" ? turnRaw.apiKey : d.turn.apiKey,
       urls: Array.isArray(turnRaw.urls)
-        ? (turnRaw.urls as unknown[]).filter((u): u is string => typeof u === "string")
-        : d.turn.urls,
+        ? [...new Set((turnRaw.urls as unknown[])
+            .filter((u): u is string => typeof u === "string")
+            .map((u) => u.trim())
+            .filter((u) => u !== ""))]
+        : [...d.turn.urls],
       useFreeTurn:
         typeof turnRaw.useFreeTurn === "boolean" ? turnRaw.useFreeTurn : d.turn.useFreeTurn,
       useOpenRelayDemo:
@@ -106,9 +110,10 @@ export function normalizeP2PPersistedState(raw: unknown): P2PPersistedState {
     peerId:
       typeof s.peerId === "string" && isValidPeerId(s.peerId) ? s.peerId : generatePeerId(),
     ownDomains: Array.isArray(s.ownDomains)
-      ? (s.ownDomains as unknown[])
+      ? [...new Set((s.ownDomains as unknown[])
           .filter((x): x is string => typeof x === "string" && x.length > 0)
-          .map((x) => x.toLowerCase())
+          .map((x) => x.trim().toLowerCase())
+          .filter((x) => isValidDomain(x)))]
       : [],
   };
 }
@@ -124,28 +129,28 @@ export function createMemoryP2PStore(
   initial: P2PPersistedState = defaultP2PPersistedState(),
 ): P2PSettingsStore & { peek(): P2PPersistedState } {
   let current: P2PPersistedState = {
-    settings: { ...initial.settings, turn: { ...initial.settings.turn } },
+    settings: { ...initial.settings, turn: { ...initial.settings.turn, urls: [...initial.settings.turn.urls] }, media: { ...initial.settings.media } },
     peerId: initial.peerId,
     ownDomains: [...initial.ownDomains],
   };
   return {
     async get() {
       return {
-        settings: { ...current.settings, turn: { ...current.settings.turn }, media: { ...current.settings.media } },
+        settings: { ...current.settings, turn: { ...current.settings.turn, urls: [...current.settings.turn.urls] }, media: { ...current.settings.media } },
         peerId: current.peerId,
         ownDomains: [...current.ownDomains],
       };
     },
     async set(next) {
       current = {
-        settings: { ...next.settings, turn: { ...next.settings.turn }, media: { ...next.settings.media } },
+        settings: { ...next.settings, turn: { ...next.settings.turn, urls: [...next.settings.turn.urls] }, media: { ...next.settings.media } },
         peerId: next.peerId,
         ownDomains: [...next.ownDomains],
       };
     },
     peek() {
       return {
-        settings: { ...current.settings, turn: { ...current.settings.turn }, media: { ...current.settings.media } },
+        settings: { ...current.settings, turn: { ...current.settings.turn, urls: [...current.settings.turn.urls] }, media: { ...current.settings.media } },
         peerId: current.peerId,
         ownDomains: [...current.ownDomains],
       };

@@ -261,6 +261,10 @@ export class GroupCall {
   /** Remove a participant (group-leave or drop). If it was the
    *  mixer, re-elect; if the group shrank, fall back to mesh. */
   removeParticipant(peerId: string): void {
+    // Hunt 11: a duplicate/unknown leave emitted participant-left and
+    // ran updateMode(shrank=true), which could drop a live mixer for
+    // a shrink that never happened.
+    if (!this.participants.has(peerId)) return;
     const wasMixer = this._mixerPeerId === peerId;
     this.participants.delete(peerId);
     this.dropForwardingFor(peerId);

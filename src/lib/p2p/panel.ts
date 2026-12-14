@@ -41,10 +41,13 @@ export interface P2PPanelDeps {
    *  edits a TURN field. The integration pass owns persistence
    *  (the P2P store); the caller re-renders with the updated copy. */
   onSettingsChange?: (next: P2PSettings) => void;
-  /** Rotate the peer id (old id stops being advertised). */
-  onRotatePeerId?: () => void;
+  /** Rotate the peer id (old id stops being advertised). May return
+   *  the new id (or a promise of it) so the panel can show it —
+   *  hunt 11: the returned id was discarded and the panel kept
+   *  displaying the old, no-longer-advertised peer ID. */
+  onRotatePeerId?: () => void | string | Promise<void | string>;
   /** Reset the peer id AND clear every P2P setting + TURN key. */
-  onResetPeerId?: () => void;
+  onResetPeerId?: () => void | string | Promise<void | string>;
 }
 
 function esc(s: string): string {
@@ -234,10 +237,15 @@ export function renderP2PPanelHtml(deps: P2PPanelDeps): string {
  */
 export function mountP2PPanel(root: HTMLElement, deps: P2PPanelDeps): void {
   let settings: P2PSettings = { ...defaultP2PSettings(), ...deps.settings };
-  const render = (): void => {
-    root.innerHTML = renderP2PPanelHtml({ ...deps, settings });
+  let peerId = deps.peerId;
+  // Hunt 11: every toggle re-renders innerHTML, destroying the
+  // focused control — keyboard focus fell to the body after every
+  // flip (same defect hunt 10 fixed in the stats panel). render()
+  // takes the id to refocus.
+  const render = (focusId?: string): void => {
+    root.innerHTML = renderP2PPanelHtml({ ...deps, settings, peerId });
     const $ = (id: string) => root.querySelector<HTMLElement>(`#${id}`) as HTMLButtonElement | HTMLInputElement | null;
-    const flip = (mutate: (next: P2PSettings) => void): void => {
+    const flip = (mutate: (next: P2PSettings) => void, focusId?: string): void => {
       const next: P2PSettings = {
         ...settings,
         turn: { ...settings.turn, urls: [...settings.turn.urls] },
@@ -246,17 +254,17 @@ export function mountP2PPanel(root: HTMLElement, deps: P2PPanelDeps): void {
       mutate(next);
       settings = next;
       deps.onSettingsChange?.(settings);
-      render();
+      render(focusId);
     };
     const masterBtn = $("an-p2p-toggle-master");
     masterBtn?.addEventListener("click", () => flip((next) => {
       next.enabled = !next.enabled;
-    }));
+    }, "an-p2p-toggle-master"));
     const featureBtn = (id: string, key: "sites" | "collab" | "mail" | "drive" | "serveSites"): void => {
       $(id)?.addEventListener("click", () =>
         flip((next) => {
           next[key] = !next[key];
-        }),
+        }, id),
       );
     };
     featureBtn("an-p2p-toggle-sites", "sites");
@@ -268,7 +276,7 @@ export function mountP2PPanel(root: HTMLElement, deps: P2PPanelDeps): void {
       $(id)?.addEventListener("click", () =>
         flip((next) => {
           next.media[key] = !next.media[key];
-        }),
+        }, id),
       );
     };
     mediaBtn("an-p2p-toggle-media", "enabled");
@@ -280,14 +288,14 @@ export function mountP2PPanel(root: HTMLElement, deps: P2PPanelDeps): void {
     $("an-p2p-toggle-turn")?.addEventListener("click", () =>
       flip((next) => {
         next.turn.enabled = !next.turn.enabled;
-      }),
+      }, "an-p2p-toggle-turn"),
     );
     const turnCheckbox = (id: string, key: "useFreeTurn" | "useOpenRelayDemo"): void => {
       const input = $(id) as HTMLInputElement | null;
       input?.addEventListener("change", () => {
         flip((next) => {
           next.turn[key] = input.checked;
-        });
+        }, id);
       });
     };
     turnCheckbox("an-p2p-turn-freeturn", "useFreeTurn");
@@ -300,13 +308,13 @@ export function mountP2PPanel(root: HTMLElement, deps: P2PPanelDeps): void {
           value === "metered-openrelay" || value === "cloudflare" || value === "custom"
             ? value
             : "none";
-      });
+      }, "an-p2p-turn-provider");
     });
     const apiKeyInput = $("an-p2p-turn-apikey") as HTMLInputElement | null;
     apiKeyInput?.addEventListener("change", () => {
       flip((next) => {
         next.turn.apiKey = apiKeyInput.value.trim();
-      });
+      }, "an-p2p-turn-apikey");
     });
     const urlsInput = $("an-p2p-turn-urls") as HTMLInputElement | null;
     urlsInput?.addEventListener("change", () => {
@@ -315,17 +323,25 @@ export function mountP2PPanel(root: HTMLElement, deps: P2PPanelDeps): void {
           .split(",")
           .map((u) => u.trim())
           .filter((u) => u !== "");
-      });
+      }, "an-p2p-turn-urls");
     });
     $("an-p2p-rotate-id")?.addEventListener("click", () => {
-      deps.onRotatePeerId?.();
-      render();
+      void Promise.resolve(deps.onRotatePeerId?.()).then((next) => {
+        if (typeof next === "string" && next) peerId = next;
+        render("an-p2p-rotate-id");
+      }).catch(() => render("an-p2p-rotate-id"));
     });
     $("an-p2p-reset-id")?.addEventListener("click", () => {
-      deps.onResetPeerId?.();
-      settings = { ...defaultP2PSettings() };
-      render();
+      void Promise.resolve(deps.onResetPeerId?.()).then((next) => {
+        if (typeof next === "string" && next) peerId = next;
+        settings = { ...defaultP2PSettings() };
+        render("an-p2p-reset-id");
+      }).catch(() => render("an-p2p-reset-id"));
     });
+    if (focusId) {
+      const target = root.querySelector<HTMLElement>(`#${focusId}`) as HTMLButtonElement | null;
+      if (target && typeof target.focus === "function") target.focus();
+    }
   };
   render();
 }

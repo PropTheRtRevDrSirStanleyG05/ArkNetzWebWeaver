@@ -90,7 +90,7 @@ export const CALLS_PANEL_DESCRIPTION =
 
 /** Plain words for the panel's states. */
 export const CALLS_OFF_COPY =
-  "Calls are off. Turn on peer-to-peer and media in Settings → P2P → Calls first.";
+  "Calls are off. Turn on peer-to-peer and media in the P2P panel (Calls section) first.";
 export const CALLS_NO_WEBRTC_COPY =
   "Calls need a browser with WebRTC — this build cannot place calls. Sites, mail, and drive still work over GitHub.";
 export const CALLS_NO_IDENTITY_COPY =
@@ -102,7 +102,7 @@ export const CALLS_ONE_AT_A_TIME_COPY =
 export const CALLS_MIXER_TRUST_COPY =
   "The mixer can technically access the media it forwards — it terminates the encrypted media session on each leg. The group always sees who the mixer is, and the mixer role is opt-in and revocable.";
 export const CALLS_NO_VOLUNTEER_COPY =
-  "No volunteer mixer — this group is in mesh mode past 5 people, so quality may suffer. Volunteer in Settings → P2P → Calls to let the group elect a mixer.";
+  "No volunteer mixer — this group is in mesh mode past 5 people, so quality may suffer. Volunteer in the P2P panel (Calls section) to let the group elect a mixer.";
 
 // Hunt 6: failure copy that says what happened, why, and what to do
 // next — never a bare "failed" with no remedy. Exported so tests can
@@ -500,12 +500,12 @@ export class MediaCallController {
       return false;
     }
     if (kind === "voice" && !settings.media.voice) {
-      this.lastError = "Voice calls are off in Settings → P2P → Calls.";
+      this.lastError = "Voice calls are off in the P2P panel (Calls section).";
       this.emit();
       return false;
     }
     if (kind === "video" && !settings.media.video) {
-      this.lastError = "Video calls are off in Settings → P2P → Calls.";
+      this.lastError = "Video calls are off in the P2P panel (Calls section).";
       this.emit();
       return false;
     }
@@ -775,7 +775,10 @@ export class MediaCallController {
 
   private stopRecordingInternal(downloadIt: boolean): void {
     if (!this.recorder) return;
-    const blobs = this.recorder.stop();
+    // Hunt 11: MediaRecorder delivers its final chunk
+    // asynchronously (dataavailable, then stop) — the synchronous
+    // stop() dropped that last chunk from the downloaded file.
+    const recorder = this.recorder;
     this.recorder = null;
     const wasRecording = this.recording;
     this.recording = false;
@@ -787,9 +790,16 @@ export class MediaCallController {
         // The session is gone — the recording already stopped.
       }
     }
-    if (downloadIt && blobs.length > 0) {
-      const blob = new Blob(blobs, { type: "video/webm" });
-      this.downloadFn(blob, `arknetz-call-${session?.callId ?? "recording"}.webm`);
+    if (downloadIt) {
+      const callId = session?.callId ?? "recording";
+      void recorder.stopAsync().then((blobs) => {
+        if (blobs.length > 0) {
+          const blob = new Blob(blobs, { type: "video/webm" });
+          this.downloadFn(blob, `arknetz-call-${callId}.webm`);
+        }
+      });
+    } else {
+      recorder.stop();
     }
   }
 
@@ -921,7 +931,7 @@ export class MediaCallController {
     }
     const settings = this.settings();
     if (!settings.media.groups) {
-      this.lastError = "Group calls are off in Settings → P2P → Calls.";
+      this.lastError = "Group calls are off in the P2P panel (Calls section).";
       this.emit();
       return false;
     }
@@ -1652,9 +1662,45 @@ export function mountCallsPanel(
   const render = (): void => {
     if (disposed) return;
     const vm = controller.viewModel();
+    // Hunt 11: re-rendering on every controller change destroyed
+    // the focused control (mute toggle, address input while a peer
+    // refresh landed) and keyboard focus fell to the body. Capture
+    // the focused control's identity and restore it after render.
+    let focusSelector: string | null = null;
+    let caret: number | null = null;
+    if (typeof document !== "undefined") {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && root.contains(active)) {
+        const action = active.getAttribute("data-action");
+        const input = active.getAttribute("data-input");
+        const peerId = active.getAttribute("data-peer-id");
+        if (active.id) focusSelector = `#${active.id}`;
+        else if (input) focusSelector = `[data-input="${input}"]`;
+        else if (action) {
+          focusSelector = peerId
+            ? `[data-action="${action}"][data-peer-id="${peerId}"]`
+            : `[data-action="${action}"]`;
+        }
+        const sel = (active as HTMLInputElement).selectionStart;
+        if (typeof sel === "number") caret = sel;
+      }
+    }
     root.innerHTML = renderCallsPanelHtml(vm);
     bind(root);
     attachAll(root);
+    if (focusSelector) {
+      const target = root.querySelector(focusSelector) as HTMLElement | null;
+      if (target && typeof target.focus === "function") {
+        target.focus();
+        if (caret !== null && typeof (target as HTMLInputElement).setSelectionRange === "function") {
+          try {
+            (target as HTMLInputElement).setSelectionRange(caret, caret);
+          } catch {
+            // Non-text input — focus alone is restored.
+          }
+        }
+      }
+    }
     // The nav button reads "Calls • ringing" while a 1:1 call or a
     // group invite is ringing — the only incoming-call signal the
     // nav has. It only updates while this panel is mounted: a call

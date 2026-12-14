@@ -137,7 +137,9 @@ export function createIndexedDBMailStore(): MailStore {
  *  collapse whitespace, lowercase. */
 export function normaliseSubject(subject: string): string {
   return subject
-    .replace(/^(re|fwd|fw)\s*:\s*/gi, "")
+    // Hunt 11: strip repeated prefixes ("Re: Re: Fwd: x") and the
+    // "Re[2]:" form, or the threading fallback splits one thread.
+    .replace(/^((re|fwd|fw)(\[\d+\])?\s*:\s*)+/gi, "")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
@@ -189,9 +191,18 @@ export function replyAllRecipients(
   replier: MailAddress,
 ): { to: MailAddress[]; cc: MailAddress[] } {
   const me = replier.toLowerCase();
-  const to = [plain.from, ...plain.to].filter((a) => a.toLowerCase() !== me);
-  const cc = plain.cc.filter((a) => a.toLowerCase() !== me);
-  return { to: [...new Set(to)], cc: [...new Set(cc)] };
+  // Hunt 11: dedupe case-insensitively AND across To/CC — a CC who
+  // was also a To recipient (or the sender) made validateDraft
+  // refuse the reply-all as "listed more than once".
+  const seen = new Set<string>([me]);
+  const take = (list: MailAddress[]): MailAddress[] =>
+    list.filter((a) => {
+      const key = a.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  return { to: take([plain.from, ...plain.to]), cc: take(plain.cc) };
 }
 
 /** Build the mail-archive repo record for one stored message (the
@@ -236,7 +247,15 @@ export class Inbox {
     issueNumber?: number,
   ): Promise<StoredMail> {
     const existing = await this.store.get(envelope.messageId);
-    if (existing) return existing;
+    if (existing) {
+      // Hunt 11: a re-poll that now knows the inbox Issue number
+      // must record it, or delete() can never close that Issue.
+      if (existing.issueNumber === undefined && issueNumber !== undefined) {
+        existing.issueNumber = issueNumber;
+        await this.store.put(existing);
+      }
+      return existing;
+    }
     const mail: StoredMail = {
       envelope,
       folder: "inbox",
@@ -300,10 +319,15 @@ export class Inbox {
     if (typeof q.sentBefore === "number") {
       mails = mails.filter((m) => m.envelope.sentAt <= (q.sentBefore as number));
     }
+    // Hunt 11: an envelope with a corrupt sentAt made toISOString()
+    // throw a raw RangeError out of search. Such mail simply does
+    // not match a date query.
+    const isoDay = (sentAt: number): string =>
+      Number.isFinite(sentAt) && Math.abs(sentAt) <= 8.64e15
+        ? new Date(sentAt).toISOString().slice(0, 10)
+        : "";
     if (q.date) {
-      mails = mails.filter(
-        (m) => new Date(m.envelope.sentAt).toISOString().slice(0, 10) === q.date,
-      );
+      mails = mails.filter((m) => isoDay(m.envelope.sentAt) === q.date);
     }
     const query = (q.query ?? "").trim().toLowerCase();
     if (query) {
@@ -313,7 +337,7 @@ export class Inbox {
           m.plaintext?.subject ?? "",
           m.plaintext?.body ?? "",
           ...(m.plaintext ? [...m.plaintext.to, ...m.plaintext.cc] : []),
-          new Date(m.envelope.sentAt).toISOString().slice(0, 10),
+          isoDay(m.envelope.sentAt),
         ]
           .join(" ")
           .toLowerCase();
@@ -338,10 +362,20 @@ export class Inbox {
     for (const [key, messages] of byKey) {
       messages.sort((a, b) => a.envelope.sentAt - b.envelope.sentAt);
       const first = messages[0]!;
-      const participants = [...new Set(messages.flatMap((m) => [m.envelope.from]))];
+      // Hunt 11: participants were senders only (To/CC missing), and
+      // a sealed first message hid the subject later messages have.
+      const participants = [
+        ...new Set(
+          messages.flatMap((m) => [
+            m.envelope.from,
+            ...(m.plaintext ? [...m.plaintext.to, ...m.plaintext.cc] : []),
+          ]),
+        ),
+      ];
       out.push({
         threadId: first.plaintext?.threadId ?? first.envelope.threadId ?? key,
-        subject: first.plaintext?.subject ?? "(no subject)",
+        subject:
+          messages.find((m) => m.plaintext?.subject)?.plaintext?.subject ?? "(no subject)",
         participants,
         messages,
         unreadCount: messages.filter((m) => m.unread).length,

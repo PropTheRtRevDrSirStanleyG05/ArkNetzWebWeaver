@@ -32,6 +32,7 @@ export class ScreenShareUnavailableError extends Error {
 export class ScreenShareSession {
   private screenStream: MediaStreamLike | null = null;
   private screenTrack: MediaTrackLike | null = null;
+  private starting: Promise<MediaTrackLike> | null = null;
   private readonly userAgent: string;
   private readonly devices: MediaDevicesLike;
 
@@ -59,6 +60,17 @@ export class ScreenShareSession {
    *  the capture itself failed). */
   async start(call: CallSession): Promise<MediaTrackLike> {
     if (this.sharing) return this.screenTrack as MediaTrackLike;
+    // Hunt 11: two concurrent starts both passed the sharing check,
+    // both captured, and the second overwrote the first track —
+    // leaking a live screen capture nobody could stop.
+    if (this.starting) return this.starting;
+    this.starting = this.startInner(call).finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  private async startInner(call: CallSession): Promise<MediaTrackLike> {
     const support = this.support();
     if (!support.supported) {
       throw new ScreenShareUnavailableError(support.reason, support.detail);
@@ -80,6 +92,9 @@ export class ScreenShareSession {
     const tracks = stream.getVideoTracks();
     const track = tracks[0];
     if (!track) {
+      for (const t of stream.getTracks()) {
+        try { t.stop(); } catch { /* already stopped */ }
+      }
       throw new ScreenShareUnavailableError("capture-failed", "Screen capture returned no video track.");
     }
     const replaced = await call.replaceVideoTrack(track);

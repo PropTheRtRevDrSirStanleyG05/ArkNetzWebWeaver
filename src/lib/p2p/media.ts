@@ -165,8 +165,13 @@ export function decodeMediaControl(data: Uint8Array): MediaControlMessage | null
  *  A peer that has never measured uplink scores 0 on that part and
  *  cannot win until it has. Pure function — fully testable. */
 export function electionScore(uplinkKbps: number, cpuHeadroom: number): number {
-  const uplinkPart = Math.min(Math.max(uplinkKbps, 0), 10_000) / 10_000;
-  const cpuPart = Math.min(Math.max(cpuHeadroom, 0), 1);
+  // Hunt 11: NaN measurements (unvalidated group-join fields) made a
+  // NaN score, and a NaN-score volunteer could never be displaced in
+  // electMixer (every comparison against NaN is false).
+  const uplink = Number.isFinite(uplinkKbps) ? uplinkKbps : 0;
+  const cpu = Number.isFinite(cpuHeadroom) ? cpuHeadroom : 0;
+  const uplinkPart = Math.min(Math.max(uplink, 0), 10_000) / 10_000;
+  const cpuPart = Math.min(Math.max(cpu, 0), 1);
   return 0.7 * uplinkPart + 0.3 * cpuPart;
 }
 
@@ -178,7 +183,7 @@ export function electMixer(
 ): string | null {
   let best: { peerId: string; score: number } | null = null;
   for (const c of candidates) {
-    if (!c.volunteer) continue;
+    if (!c.volunteer || !Number.isFinite(c.score)) continue;
     if (
       best === null ||
       c.score > best.score ||
@@ -197,7 +202,7 @@ export function electMixer(
 
 /** Shown when a call fails because no direct path and no relay exist. */
 export const CALL_NO_RELAY_NOTE =
-  "Could not connect directly and no relay is available. Add your own TURN key in Settings → P2P " +
+  "Could not connect directly and no relay is available. Add your own TURN key in the P2P panel " +
   "to connect in more networks. Calls have no fallback — unlike sites, mail, and drive, there is no GitHub path for a live call.";
 
 /** Shown while a call is relayed (MEDIA-SPEC.md §7.3). Information,
