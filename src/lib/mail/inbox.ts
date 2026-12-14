@@ -137,6 +137,13 @@ export function createIndexedDBMailStore(): MailStore {
  *  collapse whitespace, lowercase. */
 export function normaliseSubject(subject: string): string {
   return subject
+    // Hunt 12: NFC first (decomposed accents split threads, same
+    // class as hunt 11's search fix), and strip a leading mailing
+    // -list tag / whitespace so " Re: [staff] x", "[staff] Re: x"
+    // and "x" are one thread.
+    .normalize("NFC")
+    .replace(/^\s*(\[[^\]]+\]\s*)?((re|fwd|fw)(\[\d+\])?\s*:\s*)+/gi, "")
+    .replace(/^\s*\[[^\]]+\]\s*/, "")
     // Hunt 11: strip repeated prefixes ("Re: Re: Fwd: x") and the
     // "Re[2]:" form, or the threading fallback splits one thread.
     .replace(/^((re|fwd|fw)(\[\d+\])?\s*:\s*)+/gi, "")
@@ -152,10 +159,15 @@ export function threadKeyFor(mail: StoredMail): string {
   if (plain?.threadId) return `id:${plain.threadId}`;
   if (mail.envelope.threadId) return `id:${mail.envelope.threadId}`;
   const subject = normaliseSubject(plain?.subject ?? "");
+  // Hunt 12: dedupe/trim — a duplicated recipient split the
+  // fallback thread key from the same conversation without it.
   const participants = [
-    ...(plain ? [plain.from, ...plain.to, ...plain.cc] : [mail.envelope.from]),
+    ...new Set(
+      (plain ? [plain.from, ...plain.to, ...plain.cc] : [mail.envelope.from]).map((a) =>
+        a.trim().toLowerCase(),
+      ),
+    ),
   ]
-    .map((a) => a.toLowerCase())
     .sort()
     .join(",");
   return `subj:${subject}|${participants}`;
@@ -194,14 +206,18 @@ export function replyAllRecipients(
   // Hunt 11: dedupe case-insensitively AND across To/CC — a CC who
   // was also a To recipient (or the sender) made validateDraft
   // refuse the reply-all as "listed more than once".
-  const seen = new Set<string>([me]);
+  const seen = new Set<string>([me.trim()]);
+  // Hunt 12: trim padded addresses — " Alice@x " survived dedupe
+  // against "alice@x" and validateDraft then refused / mis-sealed.
   const take = (list: MailAddress[]): MailAddress[] =>
-    list.filter((a) => {
-      const key = a.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    list
+      .map((a) => a.trim() as MailAddress)
+      .filter((a) => {
+        const key = a.toLowerCase();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
   return { to: take([plain.from, ...plain.to]), cc: take(plain.cc) };
 }
 
@@ -364,14 +380,19 @@ export class Inbox {
       const first = messages[0]!;
       // Hunt 11: participants were senders only (To/CC missing), and
       // a sealed first message hid the subject later messages have.
-      const participants = [
-        ...new Set(
-          messages.flatMap((m) => [
-            m.envelope.from,
-            ...(m.plaintext ? [...m.plaintext.to, ...m.plaintext.cc] : []),
-          ]),
-        ),
-      ];
+      // Hunt 12: case-insensitive dedupe (Alice@x + alice@x were
+      // two participants), keeping the first-seen spelling.
+      const byKey = new Map<string, MailAddress>();
+      for (const m of messages) {
+        for (const a of [
+          m.envelope.from,
+          ...(m.plaintext ? [...m.plaintext.to, ...m.plaintext.cc] : []),
+        ]) {
+          const key = a.trim().toLowerCase();
+          if (key && !byKey.has(key)) byKey.set(key, a.trim() as MailAddress);
+        }
+      }
+      const participants = [...byKey.values()];
       out.push({
         threadId: first.plaintext?.threadId ?? first.envelope.threadId ?? key,
         subject:

@@ -264,10 +264,15 @@ function listItemParent(block: BlockNode, path: number[]): { items: ListItem[]; 
 }
 
 function countListItems(items: ListItem[]): number {
+  // Hunt 12: iterative + malformed-shape tolerant (deep/null items
+  // crashed validation before the depth check could report).
   let n = 0;
-  for (const item of items) {
+  const stack: unknown[] = Array.isArray(items) ? [...items] : [];
+  while (stack.length > 0) {
+    const item = stack.pop() as ListItem | null;
+    if (!item || typeof item !== "object") continue;
     n += 1;
-    if (item.children) n += countListItems(item.children);
+    if (Array.isArray(item.children)) stack.push(...item.children);
   }
   return n;
 }
@@ -508,14 +513,24 @@ export function toggleTableHeader(block: BlockNode): boolean {
 
 /** Validate a block tree against the whitelist. Returns the list of
  *  problems; an empty list means the block is safe to store/render. */
-export function validateBlock(block: BlockNode, path = "blocks[0]"): string[] {
+export function validateBlock(block: BlockNode, path = "blocks[0]", depth = 0): string[] {
   const problems: string[] = [];
   if (!block || typeof block !== "object") return [`${path}: not an object`];
+  // Hunt 12: crafted nesting thousands deep overflowed the stack
+  // in validation (and the apps.embed gate below).
+  if (depth > 100) return [`${path}: blocks nested too deeply (over 100 levels)`];
+  // Hunt 12: non-string text/media fields passed validation and
+  // then crashed the renderer; report them here.
+  for (const field of ["text", "title", "subtitle", "alt", "caption", "href", "src", "poster", "language", "appSrc", "appSrcdoc"] as const) {
+    if (block[field] !== undefined && typeof block[field] !== "string") {
+      problems.push(`${path}: ${field} is not a string`);
+    }
+  }
   if (!isBlockType(block.type)) {
     problems.push(`${path}: unknown block type ${JSON.stringify((block as BlockNode).type)}`);
     return problems;
   }
-  if (block.appSrcdoc && new TextEncoder().encode(block.appSrcdoc).length > 150 * 1024) {
+  if (typeof block.appSrcdoc === "string" && block.appSrcdoc && new TextEncoder().encode(block.appSrcdoc).length > 150 * 1024) {
     // Hunt 11: the cap is bytes — multibyte text slipped past a
     // character count (100k "é" = 200 KB passed).
     problems.push(`${path}: app block exceeds the ~150 KB cap (${new TextEncoder().encode(block.appSrcdoc).length} bytes)`);
@@ -533,7 +548,7 @@ export function validateBlock(block: BlockNode, path = "blocks[0]"): string[] {
   if (block.items !== undefined && !Array.isArray(block.items)) {
     problems.push(`${path}: items is not an array`);
   } else {
-    for (const child of block.items ?? []) problems.push(...validateBlock(child, `${path}.items`));
+    for (const child of block.items ?? []) problems.push(...validateBlock(child, `${path}.items`, depth + 1));
   }
   if (block.columns !== undefined && !Array.isArray(block.columns)) {
     problems.push(`${path}: columns is not an array`);
@@ -543,7 +558,7 @@ export function validateBlock(block: BlockNode, path = "blocks[0]"): string[] {
         problems.push(`${path}: column is not an array`);
         continue;
       }
-      for (const child of col) problems.push(...validateBlock(child, `${path}.columns`));
+      for (const child of col) problems.push(...validateBlock(child, `${path}.columns`, depth + 1));
     }
   }
   return problems;
@@ -564,7 +579,10 @@ function validateRuns(runs: unknown, text: string | undefined, path: string): st
       continue;
     }
     if (typeof run.text !== "string") problems.push(`${path}.runs[${i}]: text is not a string`);
-    if (run.format !== undefined) {
+    if (run.format !== undefined && (typeof run.format !== "object" || run.format === null)) {
+      // Hunt 12: format:null crashed validation (reading .bold).
+      problems.push(`${path}.runs[${i}]: format is not an object`);
+    } else if (run.format !== undefined) {
       for (const key of ["bold", "italic", "underline", "strike", "code"] as const) {
         if (run.format[key] !== undefined && typeof run.format[key] !== "boolean") {
           problems.push(`${path}.runs[${i}]: format.${key} is not a boolean`);
@@ -671,8 +689,22 @@ function validateTable(block: BlockNode, path: string): string[] {
 export function validateDocument(doc: SiteDocument): string[] {
   const problems: string[] = [];
   if (!doc || typeof doc !== "object") return ["document: not an object"];
-  if (!doc.domain) problems.push("document: missing domain");
-  if (!doc.title) problems.push("document: missing title");
+  // Hunt 12: non-string domain/title and a missing blocks array
+  // validated clean, then crashed/mis-published downstream.
+  if (typeof doc.domain !== "string" || !doc.domain) problems.push("document: missing domain");
+  if (typeof doc.title !== "string" || !doc.title) problems.push("document: missing title");
+  if (!Array.isArray(doc.blocks)) problems.push("document: blocks is not an array");
+  if (doc.nav !== undefined) {
+    if (!Array.isArray(doc.nav)) {
+      problems.push("document: nav is not an array");
+    } else {
+      doc.nav.forEach((n, i) => {
+        if (!n || typeof n !== "object" || typeof n.label !== "string" || typeof n.href !== "string") {
+          problems.push(`document: nav[${i}] needs a string label and href`);
+        }
+      });
+    }
+  }
   const sections: [string, BlockNode[] | undefined][] = [
     ["header", doc.header],
     ["blocks", doc.blocks],
@@ -680,7 +712,7 @@ export function validateDocument(doc: SiteDocument): string[] {
   ];
   for (const [name, section] of sections) {
     if (section !== undefined && !Array.isArray(section)) {
-      problems.push(`document: ${name} is not an array`);
+      if (name !== "blocks") problems.push(`document: ${name} is not an array`);
       continue;
     }
     (section ?? []).forEach((b, i) => problems.push(...validateBlock(b, `${name}[${i}]`)));
@@ -698,10 +730,11 @@ export function validateDocument(doc: SiteDocument): string[] {
           problems.push(`pages.${slug}: not an object`);
           continue;
         }
-        if (!page.title) problems.push(`pages.${slug}: missing title`);
+        if (typeof page.title !== "string" || !page.title) problems.push(`pages.${slug}: missing title`);
+        if (!Array.isArray(page.blocks)) problems.push(`pages.${slug}: blocks is not an array`);
         for (const [name, section] of [["header", page.header], ["blocks", page.blocks], ["footer", page.footer]] as [string, BlockNode[] | undefined][]) {
           if (section !== undefined && !Array.isArray(section)) {
-            problems.push(`pages.${slug}: ${name} is not an array`);
+            if (name !== "blocks") problems.push(`pages.${slug}: ${name} is not an array`);
             continue;
           }
           (section ?? []).forEach((b, i) => problems.push(...validateBlock(b, `pages.${slug}.${name}[${i}]`)));
@@ -718,21 +751,30 @@ export function validateDocument(doc: SiteDocument): string[] {
  *  inside Columns (or on a sub-page) published for roles without
  *  the flag. */
 export function documentHasAppBlock(doc: SiteDocument): boolean {
-  const inBlocks = (blocks: BlockNode[] | undefined): boolean =>
-    Array.isArray(blocks) &&
-    blocks.some(
-      (b) =>
-        !!b &&
-        typeof b === "object" &&
-        (b.type === "app" ||
-          inBlocks(b.items) ||
-          (Array.isArray(b.columns) && b.columns.some((col) => inBlocks(col)))),
-    );
-  const inDoc = (d: SiteDocument): boolean =>
-    inBlocks(d.header) || inBlocks(d.blocks) || inBlocks(d.footer);
-  if (inDoc(doc)) return true;
-  if (doc.pages && typeof doc.pages === "object") {
-    return Object.values(doc.pages).some((page) => !!page && typeof page === "object" && inDoc(page));
+  // Hunt 12: iterative walk — deep nesting overflowed the stack,
+  // which would have crashed Publish instead of gating the app.
+  const stack: unknown[] = [];
+  const pushDoc = (d: SiteDocument): void => {
+    for (const section of [d.header, d.blocks, d.footer]) {
+      if (Array.isArray(section)) stack.push(...section);
+    }
+  };
+  if (doc && typeof doc === "object") {
+    pushDoc(doc);
+    if (doc.pages && typeof doc.pages === "object") {
+      for (const page of Object.values(doc.pages)) {
+        if (page && typeof page === "object") pushDoc(page);
+      }
+    }
+  }
+  while (stack.length > 0) {
+    const b = stack.pop() as BlockNode | null;
+    if (!b || typeof b !== "object") continue;
+    if (b.type === "app") return true;
+    if (Array.isArray(b.items)) stack.push(...b.items);
+    if (Array.isArray(b.columns)) {
+      for (const col of b.columns) if (Array.isArray(col)) stack.push(...col);
+    }
   }
   return false;
 }

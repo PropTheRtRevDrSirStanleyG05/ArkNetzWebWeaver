@@ -77,8 +77,10 @@ function contentsUrl(owner: string, repo: string): string {
  *  is dropped, never pasted raw. */
 function githubBodyMessage(text: string): string {
   try {
-    const parsed = JSON.parse(text) as { message?: unknown };
-    if (typeof parsed.message === "string" && parsed.message.trim()) {
+    const parsed = JSON.parse(text) as { message?: unknown } | null;
+    // Hunt 12: a JSON-null error body crashed here (parsed.message
+    // on null) — same raw-TypeError class as hunt 11's SyntaxError.
+    if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
       return parsed.message.trim().slice(0, 200);
     }
   } catch {
@@ -157,7 +159,8 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
     } catch {
       return { ok: false, reason: "Publish failed — GitHub returned an unreadable reply checking the existing file; nothing was published. Try again." };
     }
-    if (typeof body.sha !== "string" || !body.sha) {
+    // Hunt 12: JSON-null / non-object 200 bodies crashed on body.sha.
+    if (!body || typeof body !== "object" || typeof body.sha !== "string" || !body.sha) {
       return { ok: false, reason: "Publish failed — GitHub returned a file without a SHA; refusing to overwrite blindly" };
     }
     existingSha = body.sha;
@@ -201,7 +204,8 @@ export async function publishSite(input: PublishInput): Promise<PublishResult> {
     // say so honestly instead of throwing — a retry would re-publish.
     return { ok: false, reason: "Publish may have succeeded — GitHub accepted the write but returned an unreadable reply, so the commit could not be confirmed. Check the site before publishing again." };
   }
-  const commitSha = putJson.commit?.sha;
+  // Hunt 12: a JSON-null PUT reply crashed on putJson.commit.
+  const commitSha = putJson && typeof putJson === "object" ? putJson.commit?.sha : undefined;
   if (typeof commitSha !== "string" || !commitSha) {
     return { ok: false, reason: "Publish failed — GitHub accepted the write but returned no commit SHA" };
   }

@@ -132,7 +132,7 @@ function appBridgeTokenFor(block: BlockNode, options?: RenderOptions): string | 
 /** Render a block's text field: inline runs when the block carries
  *  formatting, plain escaped text otherwise. */
 function renderText(block: BlockNode, options?: RenderOptions): string {
-  if (block.runs && block.runs.length > 0) return renderInlineRuns(block.runs, options?.rewriteHref);
+  if (Array.isArray(block.runs) && block.runs.length > 0) return renderInlineRuns(block.runs, options?.rewriteHref);
   return escapeHtml(block.text ?? "");
 }
 
@@ -147,7 +147,7 @@ function outHref(raw: string | null | undefined, options?: RenderOptions): strin
 
 /** Plain text of a block (runs or text), for diffs and summaries. */
 export function blockPlainText(block: BlockNode): string {
-  return block.runs && block.runs.length > 0 ? plainText(block.runs) : (block.text ?? "");
+  return Array.isArray(block.runs) && block.runs.length > 0 ? plainText(block.runs) : (typeof block.text === "string" ? block.text : "");
 }
 
 function safeSrc(src: string | undefined): string | null {
@@ -157,7 +157,8 @@ function safeSrc(src: string | undefined): string | null {
 
 export function visibilityClasses(block: BlockNode): string {
   const v = block.visibleOn;
-  if (!v || v.length === 3) return "";
+  // Hunt 12: a non-array visibleOn from malformed JSON crashed here.
+  if (!Array.isArray(v) || v.length === 3) return "";
   const hidden: string[] = [];
   if (!v.includes("desktop")) hidden.push("an-hide-desktop");
   if (!v.includes("tablet")) hidden.push("an-hide-tablet");
@@ -165,10 +166,16 @@ export function visibilityClasses(block: BlockNode): string {
   return hidden.join(" ");
 }
 
+/** Hunt 12: crafted documents nesting containers thousands deep
+ *  overflowed the call stack. Past this depth a placeholder renders
+ *  instead — far beyond any real layout nesting. */
+const MAX_RENDER_DEPTH = 100;
+
 /** The shared renderer: editor and reader both call this, never a fork. */
-export function renderBlock(block: BlockNode, options?: RenderOptions): string {
+export function renderBlock(block: BlockNode, options?: RenderOptions, depth = 0): string {
   if (!block || typeof block !== "object") return `<p class="an-unknown">[invalid block]</p>`;
-  const html = renderBlockInner(block, options);
+  if (depth > MAX_RENDER_DEPTH) return `<p class="an-unknown">[block nested too deeply]</p>`;
+  const html = renderBlockInner(block, options, depth);
   const cls = visibilityClasses(block);
   return cls ? `<div class="${cls}">${html}</div>` : html;
 }
@@ -176,29 +183,36 @@ export function renderBlock(block: BlockNode, options?: RenderOptions): string {
 /** Render a list item's text: inline runs when it carries formatting,
  *  plain escaped text otherwise. Children nest as the same list kind
  *  inside the <li>, so a nested list stays one semantic list. */
-function renderListItem(item: ListItem, tag: "ul" | "ol"): string {
-  const inner = item.runs && item.runs.length > 0 ? renderInlineRuns(item.runs) : escapeHtml(item.text ?? "");
+function renderListItem(item: ListItem, tag: "ul" | "ol", depth = 0, rewriteHref?: (href: string) => string): string {
+  // Hunt 12: null items / non-array children from malformed JSON
+  // crashed; deep nesting overflowed the stack.
+  if (!item || typeof item !== "object") return `<li class="an-unknown">[invalid item]</li>`;
+  if (depth > MAX_RENDER_DEPTH) return `<li class="an-unknown">[list nested too deeply]</li>`;
+  const inner = Array.isArray(item.runs) && item.runs.length > 0 ? renderInlineRuns(item.runs, rewriteHref) : escapeHtml(item.text ?? "");
   const kids =
-    item.children && item.children.length > 0
-      ? `<${tag}>${item.children.map((c) => renderListItem(c, tag)).join("")}</${tag}>`
+    Array.isArray(item.children) && item.children.length > 0
+      ? `<${tag}>${item.children.map((c) => renderListItem(c, tag, depth + 1, rewriteHref)).join("")}</${tag}>`
       : "";
   return `<li>${inner}${kids}</li>`;
 }
 
 /** Render a table cell: inline runs when it carries formatting, plain
  *  escaped text otherwise. */
-function renderTableCell(cell: TableCell): string {
-  return cell.runs && cell.runs.length > 0 ? renderInlineRuns(cell.runs) : escapeHtml(cell.text ?? "");
+function renderTableCell(cell: TableCell, rewriteHref?: (href: string) => string): string {
+  if (!cell || typeof cell !== "object") return "";
+  return Array.isArray(cell.runs) && cell.runs.length > 0 ? renderInlineRuns(cell.runs, rewriteHref) : escapeHtml(cell.text ?? "");
 }
 
-function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
+function renderBlockInner(block: BlockNode, options?: RenderOptions, depth = 0): string {
+  if (!block || typeof block !== "object") return `<p class="an-unknown">[invalid block]</p>`;
+  if (depth > MAX_RENDER_DEPTH) return `<p class="an-unknown">[block nested too deeply]</p>`;
   switch (block.type) {
     case "list": {
       // A malformed list (no listItems array — e.g. hand-written JSON)
       // renders as a visible placeholder, never as raw content.
       if (!Array.isArray(block.listItems)) return `<p class="an-unknown">[invalid list block]</p>`;
       const tag = block.listStyle === "ol" ? "ol" : "ul";
-      return `<${tag} class="an-list">${block.listItems.map((i) => renderListItem(i, tag)).join("")}</${tag}>`;
+      return `<${tag} class="an-list">${block.listItems.map((i) => renderListItem(i, tag, 0, options?.rewriteHref)).join("")}</${tag}>`;
     }
     case "table": {
       // Same guard as lists: malformed rows render as a placeholder.
@@ -208,10 +222,10 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       const header = block.headerRow !== false;
       const caption = block.caption ? `<caption>${escapeHtml(block.caption)}</caption>` : "";
       const head = header
-        ? `<thead><tr>${(block.rows[0] as TableCell[]).map((c) => `<th scope="col">${renderTableCell(c)}</th>`).join("")}</tr></thead>`
+        ? `<thead><tr>${(block.rows[0] as TableCell[]).map((c) => `<th scope="col">${renderTableCell(c, options?.rewriteHref)}</th>`).join("")}</tr></thead>`
         : "";
       const bodyRows = header ? block.rows.slice(1) : block.rows;
-      const body = `<tbody>${bodyRows.map((row) => `<tr>${row.map((c) => `<td>${renderTableCell(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
+      const body = `<tbody>${bodyRows.map((row) => `<tr>${row.map((c) => `<td>${renderTableCell(c, options?.rewriteHref)}</td>`).join("")}</tr>`).join("")}</tbody>`;
       return `<div class="an-table-wrap"><table class="an-table">${caption}${head}${body}</table></div>`;
     }
     case "h1":
@@ -244,6 +258,7 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
     case "nav": {
       const items = (Array.isArray(block.items) ? block.items : [])
         .map((i) => {
+          if (!i || typeof i !== "object") return "";
           const href = outHref(safeSrc(i.href), options);
           return `<a href="${escapeHtml(href)}"${arknetzLinkAttrs(href)}>${escapeHtml(i.text ?? "")}</a>`;
         })
@@ -252,19 +267,19 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
     }
     case "cols": {
       const cols = (Array.isArray(block.columns) ? block.columns : [])
-        .map((col) => `<div class="an-col">${(Array.isArray(col) ? col : []).map((b) => renderBlock(b, options)).join("")}</div>`)
+        .map((col) => `<div class="an-col">${(Array.isArray(col) ? col : []).map((b) => renderBlock(b, options, depth + 1)).join("")}</div>`)
         .join("");
       return `<div class="an-cols">${cols}</div>`;
     }
     case "cards": {
       const cards = (Array.isArray(block.items) ? block.items : [])
-        .map((i) => `<article class="an-card">${renderBlock(i, options)}</article>`)
+        .map((i) => `<article class="an-card">${renderBlock(i, options, depth + 1)}</article>`)
         .join("");
       return `<div class="an-cards">${cards}</div>`;
     }
     case "series-grid": {
       const items = (Array.isArray(block.items) ? block.items : [])
-        .map((i) => `<article class="an-card">${renderBlock(i, options)}</article>`)
+        .map((i) => `<article class="an-card">${renderBlock(i, options, depth + 1)}</article>`)
         .join("");
       return `<section class="an-series"><h2>${escapeHtml(block.title ?? "Series")}</h2><div class="an-cards">${items}</div></section>`;
     }
@@ -300,6 +315,7 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
     case "docs-sidebar": {
       const items = (Array.isArray(block.items) ? block.items : [])
         .map((i) => {
+          if (!i || typeof i !== "object") return "";
           const href = outHref(safeSrc(i.href), options);
           return `<li><a href="${escapeHtml(href)}"${arknetzLinkAttrs(href)}>${escapeHtml(i.text ?? "")}</a></li>`;
         })
@@ -308,7 +324,7 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
     }
     case "gallery": {
       const items = (Array.isArray(block.items) ? block.items : [])
-        .map((i) => renderBlockInner(i, options))
+        .map((i) => renderBlockInner(i, options, depth + 1))
         .join("");
       return `<div class="an-gallery">${items}</div>`;
     }
@@ -328,7 +344,7 @@ function renderBlockInner(block: BlockNode, options?: RenderOptions): string {
       // id there is no shim and no save API. URL-sourced apps (appSrc)
       // never get a shim — the bridge serves srcdoc iframes only, whose
       // origin is the opaque "null" the bridge authenticates against.
-      if (block.appSrcdoc) {
+      if (typeof block.appSrcdoc === "string" && block.appSrcdoc) {
         const token = appBridgeTokenFor(block, options);
         const srcdoc = token ? injectAppBridgeShim(block.appSrcdoc, token) : block.appSrcdoc;
         return `<iframe class="an-app" title="Embedded app" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" srcdoc="${escapeHtml(srcdoc)}"></iframe>`;

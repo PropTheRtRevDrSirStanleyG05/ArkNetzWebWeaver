@@ -35,25 +35,35 @@ export function parseMailingList(raw: unknown): MailingList {
     throw new Error("mailing list is not an object");
   }
   const l = raw as Record<string, unknown>;
-  if (typeof l.address !== "string" || !l.address.includes("@")) {
+  // Hunt 12: hand-edited entries with whitespace padding
+  // (" staff@… ", " bob@… ") parsed verbatim — the list was then
+  // unfindable by its real address and members were mailed with
+  // spaces attached. Trim address/members like expandRecipients
+  // already trims direct addresses.
+  const address = typeof l.address === "string" ? l.address.trim() : "";
+  if (!address.includes("@")) {
     throw new Error(`mailing list has an invalid address: ${String(l.address)}`);
   }
   if (!Array.isArray(l.members)) {
-    throw new Error(`mailing list ${l.address} has no members array`);
+    throw new Error(`mailing list ${address} has no members array`);
   }
   const members = (l.members as unknown[]).filter(
-    (m): m is string => typeof m === "string" && m.includes("@"),
+    (m): m is string => typeof m === "string" && m.trim().includes("@"),
   );
   if (members.length !== (l.members as unknown[]).length) {
-    throw new Error(`mailing list ${l.address} has invalid member addresses`);
+    throw new Error(`mailing list ${address} has invalid member addresses`);
   }
   return {
-    address: l.address as MailAddress,
-    name: typeof l.name === "string" ? l.name : (l.address as string),
-    domain: typeof l.domain === "string" ? l.domain : (l.address as string).split("@")[1]!,
-    members: [...new Set(members.map((m) => m.toLowerCase()))],
-    owner: typeof l.owner === "string" ? l.owner : "",
-    updatedAt: typeof l.updatedAt === "number" ? l.updatedAt : 0,
+    address: address as MailAddress,
+    name: typeof l.name === "string" && l.name.trim() ? l.name : address,
+    domain:
+      typeof l.domain === "string" && l.domain.trim()
+        ? l.domain.trim().toLowerCase()
+        : address.split("@")[1]!.toLowerCase(),
+    members: [...new Set(members.map((m) => m.trim().toLowerCase()))] as MailAddress[],
+    owner: typeof l.owner === "string" ? l.owner.trim() : "",
+    updatedAt:
+      typeof l.updatedAt === "number" && Number.isFinite(l.updatedAt) ? l.updatedAt : 0,
   };
 }
 
@@ -129,24 +139,37 @@ export class MailListStore {
     const unknownLists: MailAddress[] = [];
     const seenPeople = new Set<string>();
     const seenLists = new Set<string>();
-    const walk = (list: MailingList): void => {
-      const key = list.address.toLowerCase();
-      if (seenLists.has(key)) return;
-      seenLists.add(key);
-      for (const member of list.members) {
-        const nested = this.lookup(member);
-        if (nested) {
-          walk(nested);
-        } else if (member.includes("@") && this.looksLikeListAddress(member)) {
-          if (!unknownLists.includes(member)) unknownLists.push(member);
-        } else if (!seenPeople.has(member)) {
-          seenPeople.add(member);
-          members.push(member);
-        }
-      }
-    };
+    // Hunt 12: iterative walk — a crafted mail_lists file chaining
+    // tens of thousands of nested lists overflowed the call stack
+    // (RangeError out of compose) with the recursive walk. Explicit
+    // frames keep the old depth-first member order.
     const root = this.lookup(address);
-    if (root) walk(root);
+    const stack: { list: MailingList; next: number }[] = [];
+    if (root) {
+      seenLists.add(root.address.toLowerCase());
+      stack.push({ list: root, next: 0 });
+    }
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1] as { list: MailingList; next: number };
+      if (frame.next >= frame.list.members.length) {
+        stack.pop();
+        continue;
+      }
+      const member = frame.list.members[frame.next++] as MailAddress;
+      const nested = this.lookup(member);
+      if (nested) {
+        const key = nested.address.toLowerCase();
+        if (!seenLists.has(key)) {
+          seenLists.add(key);
+          stack.push({ list: nested, next: 0 });
+        }
+      } else if (member.includes("@") && this.looksLikeListAddress(member)) {
+        if (!unknownLists.includes(member)) unknownLists.push(member);
+      } else if (!seenPeople.has(member)) {
+        seenPeople.add(member);
+        members.push(member);
+      }
+    }
     return { members, unknownLists };
   }
 
@@ -441,6 +464,11 @@ export async function loadMailListStore(
             // Skip the malformed entry; keep the rest.
           }
         }
+        // Hunt 12: a file whose EVERY entry is malformed is corrupt
+        // in effect — returning [] blocked the plain-file fallback
+        // hunt 11 added for a corrupt .zst. (A genuinely empty
+        // lists array still returns [], no fallback.)
+        if (entries.length > 0 && out.length === 0) return null;
         return out;
       };
       let lists: MailingList[] | null = null;

@@ -349,7 +349,27 @@ export interface ModeratedDocument {
 }
 
 function cloneDocument(site: SiteDocument): SiteDocument {
-  return JSON.parse(JSON.stringify(site)) as SiteDocument;
+  // Hunt 12: JSON.stringify/parse (and structuredClone) overflow
+  // the stack on documents nested thousands deep. Iterative
+  // deep clone of the JSON-shaped document instead.
+  const root: Record<string, unknown> = {};
+  const stack: [unknown, Record<string, unknown> | unknown[]][] = [[site, root]];
+  while (stack.length > 0) {
+    const [src, dst] = stack.pop() as [unknown, Record<string, unknown> | unknown[]];
+    const entries: [string, unknown][] = Array.isArray(src)
+      ? (src as unknown[]).map((v, i) => [String(i), v] as [string, unknown])
+      : Object.entries(src as Record<string, unknown>);
+    for (const [key, value] of entries) {
+      if (value && typeof value === "object") {
+        const child: Record<string, unknown> | unknown[] = Array.isArray(value) ? [] : {};
+        (dst as Record<string, unknown>)[key] = child;
+        stack.push([value, child]);
+      } else {
+        (dst as Record<string, unknown>)[key] = value;
+      }
+    }
+  }
+  return root as unknown as SiteDocument;
 }
 
 /** Every document a patch can reach: the root plus its sub-pages.
@@ -365,14 +385,18 @@ function sectionsOf(doc: SiteDocument): BlockNode[][] {
   return [doc.header ?? [], doc.blocks ?? [], doc.footer ?? []];
 }
 
-/** Visit a block and everything nested in it (items / columns). */
+/** Visit a block and everything nested in it (items / columns).
+ *  Hunt 12: iterative — crafted deep nesting overflowed the stack
+ *  during redaction, leaving the content unmoderated. */
 function walkBlock(block: BlockNode, fn: (b: BlockNode) => void): void {
-  if (!block || typeof block !== "object") return;
-  fn(block);
-  if (Array.isArray(block.items)) for (const child of block.items) walkBlock(child, fn);
-  if (Array.isArray(block.columns)) {
-    for (const col of block.columns) {
-      if (Array.isArray(col)) for (const child of col) walkBlock(child, fn);
+  const stack: BlockNode[] = [block];
+  while (stack.length > 0) {
+    const b = stack.pop() as BlockNode;
+    if (!b || typeof b !== "object") continue;
+    fn(b);
+    if (Array.isArray(b.items)) stack.push(...b.items);
+    if (Array.isArray(b.columns)) {
+      for (const col of b.columns) if (Array.isArray(col)) stack.push(...col);
     }
   }
 }
@@ -393,19 +417,29 @@ function findBlocks(site: SiteDocument, postId: string): BlockNode[] {
  *  sub-pages, nested containers). Returns how many were removed. */
 function removeBlocksById(site: SiteDocument, postId: string): number {
   let removed = 0;
-  const filter = (blocks: BlockNode[]): BlockNode[] =>
-    blocks.filter((b) => {
-      if (b && b.id === postId) { removed += 1; return false; }
-      if (b && Array.isArray(b.items)) b.items = filter(b.items);
-      if (b && Array.isArray(b.columns)) {
-        b.columns = b.columns.map((col) => (Array.isArray(col) ? filter(col) : col));
-      }
-      return true;
-    });
+  // Hunt 12: iterative in-place filtering (the recursive filter
+  // overflowed on deeply nested containers).
+  const arrays: BlockNode[][] = [];
   for (const doc of allDocs(site)) {
-    doc.header = filter(doc.header ?? []);
-    doc.blocks = filter(doc.blocks ?? []);
-    doc.footer = filter(doc.footer ?? []);
+    doc.header = doc.header ?? [];
+    doc.blocks = doc.blocks ?? [];
+    doc.footer = doc.footer ?? [];
+    arrays.push(doc.header, doc.blocks, doc.footer);
+  }
+  while (arrays.length > 0) {
+    const blocks = arrays.pop() as BlockNode[];
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i] as BlockNode;
+      if (b && b.id === postId) {
+        blocks.splice(i, 1);
+        removed += 1;
+        continue;
+      }
+      if (b && Array.isArray(b.items)) arrays.push(b.items);
+      if (b && Array.isArray(b.columns)) {
+        for (const col of b.columns) if (Array.isArray(col)) arrays.push(col);
+      }
+    }
   }
   return removed;
 }
@@ -428,15 +462,16 @@ function redactText(block: BlockNode, replacement: string): boolean {
       case "series-grid":
         if (b.title !== undefined) { b.title = replacement; changed = true; } break;
       case "list": {
-        const visit = (items: unknown): void => {
-          if (!Array.isArray(items)) return;
-          for (const item of items as { text?: string; runs?: unknown; children?: unknown }[]) {
-            if (item && typeof item === "object") {
-              item.text = replacement; delete item.runs; changed = true; visit(item.children);
-            }
+        // Hunt 12: iterative (deep list nesting overflowed).
+        const stack: unknown[] = Array.isArray(b.listItems) ? [...b.listItems] : [];
+        while (stack.length > 0) {
+          const item = stack.pop() as { text?: string; runs?: unknown; children?: unknown } | null;
+          if (item && typeof item === "object") {
+            item.text = replacement; delete item.runs; changed = true;
+            if (Array.isArray(item.children)) stack.push(...item.children);
           }
-        };
-        visit(b.listItems); break;
+        }
+        break;
       }
       case "table":
         if (b.caption !== undefined) { b.caption = replacement; changed = true; }
@@ -454,9 +489,18 @@ function redactText(block: BlockNode, replacement: string): boolean {
         // handled by the link case only when typed "link" — nav
         // items carry text/href on the item itself either way.
         break;
-      case "img":
+      case "img": case "video": case "audio":
+        // Hunt 12: video/audio caption+alt leaked (only img was done).
         if (b.alt) { b.alt = replacement; changed = true; }
         if (b.caption) { b.caption = replacement; changed = true; }
+        break;
+      case "app":
+        // Hunt 12: an app block's srcdoc/src is reader-visible
+        // content; replace-text left it fully readable (and
+        // reported not-applied). Clear it.
+        if (b.appSrcdoc || b.appSrc) {
+          delete b.appSrcdoc; delete b.appSrc; b.text = replacement; changed = true;
+        }
         break;
       default:
         if (b.text !== undefined && ["cards", "cols", "gallery"].includes(b.type) === false) {
@@ -477,6 +521,11 @@ function redactMedia(block: BlockNode, replacement: string): boolean {
     if (b.type === "img" || b.type === "video" || b.type === "audio") {
       b.src = replacement;
       delete b.poster; delete b.alt; delete b.caption;
+      changed = true;
+    }
+    // Hunt 12: replace-media left app blocks untouched.
+    if (b.type === "app" && (b.appSrcdoc || b.appSrc)) {
+      delete b.appSrcdoc; delete b.appSrc;
       changed = true;
     }
   });
@@ -622,6 +671,26 @@ export function applyModerationPatches(
       let changed = false;
       for (const block of scoped) {
         if (redactText(block, patch.replacementText ?? "")) changed = true;
+      }
+      if (!postId) {
+        // Hunt 12: domain-wide redaction left the site title and
+        // nav labels/hrefs (root + sub-pages) reader-visible.
+        const replacement = patch.replacementText ?? "";
+        for (const d of allDocs(doc)) {
+          if (typeof d.title === "string" && d.title && d.title !== replacement) {
+            d.title = replacement;
+            changed = true;
+          }
+          if (Array.isArray(d.nav)) {
+            for (const n of d.nav) {
+              if (n && typeof n === "object") {
+                if (n.label !== replacement) { n.label = replacement; changed = true; }
+                const home = `arknetz://${doc.domain}/`;
+                if (n.href !== home) { n.href = home; changed = true; }
+              }
+            }
+          }
+        }
       }
       if (!changed) {
         changes.push({

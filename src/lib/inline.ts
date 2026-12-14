@@ -49,6 +49,9 @@ const URL_HOSTS = new Set([
 export const MAX_DATA_URL_CHARS = 512_000;
 
 export function isSafeUrl(url: string): boolean {
+  // Hunt 12: non-string href/src from malformed site JSON crashed
+  // here (url.startsWith) instead of being refused as unsafe.
+  if (typeof url !== "string") return false;
   if (url.startsWith("data:")) {
     return (
       url.length <= MAX_DATA_URL_CHARS &&
@@ -67,6 +70,9 @@ export function isSafeUrl(url: string): boolean {
 }
 
 export function escapeHtml(s: string): string {
+  // Hunt 12: non-string text fields from malformed site JSON
+  // crashed the renderer (s.replace); render them as empty.
+  if (typeof s !== "string") return "";
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -100,7 +106,8 @@ export function sameFormat(a: InlineFormat | undefined, b: InlineFormat | undefi
 }
 
 export function plainText(runs: InlineRun[]): string {
-  return runs.map((r) => r.text).join("");
+  if (!Array.isArray(runs)) return "";
+  return runs.map((r) => (r && typeof r.text === "string" ? r.text : "")).join("");
 }
 
 export function runsFromText(text: string): InlineRun[] {
@@ -220,9 +227,11 @@ export function clearLink(runs: InlineRun[], start: number, end: number): Inline
  *  a fixed order so the output is deterministic: a > code > strong > em >
  *  u > s, innermost text last. */
 export function renderInlineRuns(runs: InlineRun[], rewriteHref?: (href: string) => string): string {
+  if (!Array.isArray(runs)) return "";
   return runs
     .map((run) => {
-      const f = run.format;
+      if (!run || typeof run !== "object") return "";
+      const f = run.format && typeof run.format === "object" ? run.format : undefined;
       if (!f || isEmptyFormat(f)) return escapeHtml(run.text);
       let inner = escapeHtml(run.text);
       if (f.strike) inner = `<s>${inner}</s>`;

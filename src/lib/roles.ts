@@ -65,14 +65,22 @@ export function canEditPath(role: TeamRole, path: string): boolean {
     // normalises like "blog/../about" instead of slipping past the
     // prefix check to a caller that decodes later. A malformed
     // escape keeps the raw value (still prefix-checked as-is).
+    // Hunt 12: decode repeatedly (bounded) — "blog/%252e%252e/about"
+    // is double-encoded ".." for any caller that decodes twice —
+    // and treat backslash as a separator, so "blog/..%5cabout"
+    // normalises like "blog/../about" too.
     let decoded = value;
-    try {
-      decoded = decodeURIComponent(value);
-    } catch {
-      decoded = value;
+    for (let i = 0; i < 4; i++) {
+      try {
+        const next = decodeURIComponent(decoded);
+        if (next === decoded) break;
+        decoded = next;
+      } catch {
+        break;
+      }
     }
     const parts: string[] = [];
-    for (const part of decoded.split("/")) {
+    for (const part of decoded.split(/[\\/]/)) {
       if (!part || part === ".") continue;
       if (part === "..") parts.pop();
       else parts.push(part);
